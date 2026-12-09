@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>easyims phone</title>
+<link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div class="app">
+  <nav class="side">
+    <div class="brand"><img src="/icon.svg" alt=""><span>easyims phone</span></div>
+    <div class="me">
+      <div class="me-number" id="me-number">—</div>
+      <div class="me-status"><span class="dot" id="dot"></span><span id="status">starting…</span></div>
+    </div>
+    <div class="tabs">
+      <button class="tab" data-tab="keypad"><svg viewBox="0 0 24 24"><path d="M6 4a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM6 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM6 16a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"/></svg><span>Keypad</span></button>
+      <button class="tab" data-tab="recents"><svg viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 18a8 8 0 1 1 0-16 8 8 0 0 1 0 16zm.5-13H11v6l5.2 3.2.8-1.3-4.5-2.7z"/></svg><span>Recents</span></button>
+      <button class="tab" data-tab="messages"><svg viewBox="0 0 24 24"><path d="M4 4h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H8l-4 4V6a2 2 0 0 1 2-2z" transform="translate(-1 0)"/></svg><span>Messages</span><b class="badge" id="badge" hidden></b></button>
+      <button class="tab" data-tab="settings"><svg viewBox="0 0 24 24"><path d="M19.4 13a7.5 7.5 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.6 7.6 0 0 0-1.7-1L15 3h-4l-.4 2.9a7.6 7.6 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.5 7.5 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1a7.6 7.6 0 0 0 1.7 1L11 21h4l.4-2.9a7.6 7.6 0 0 0 1.7-1l2.5 1 2-3.5zM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z" transform="translate(-1 0)"/></svg><span>Settings</span></button>
+    </div>
+    <div class="foot">For your own lab network. Not for emergency calls.</div>
+  </nav>
+
+  <main>
+    <section id="keypad" class="page">
+      <div class="dialer">
+        <input id="number" class="number" inputmode="tel" autocomplete="off" placeholder="Enter a number" aria-label="Number">
+        <div class="keys" id="keys"></div>
+        <div class="dial-row">
+          <span></span>
+          <button class="round call" id="call" title="Call"><svg viewBox="0 0 24 24"><path d="M6.6 10.8a15.1 15.1 0 0 0 6.6 6.6l2.2-2.2a1 1 0 0 1 1-.25 11.4 11.4 0 0 0 3.6.6 1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.45.6 3.6a1 1 0 0 1-.25 1z"/></svg></button>
+          <button class="round plain" id="back" title="Delete"><svg viewBox="0 0 24 24"><path d="M22 5H8l-6 7 6 7h14a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1zm-3.6 10.6-1.4 1.4-3-3-3 3-1.4-1.4 3-3-3-3L11 8.2l3 3 3-3 1.4 1.4-3 3z"/></svg></button>
+        </div>
+      </div>
+    </section>
+
+    <section id="recents" class="page">
+      <header class="head"><h1>Recents</h1></header>
+      <ul class="list" id="calls"></ul>
+      <div class="empty" id="calls-empty">No calls yet.</div>
+    </section>
+
+    <section id="messages" class="page messages">
+      <aside class="convs">
+        <header class="head"><h1>Messages</h1><button class="icon-btn" id="new-chat" title="New message"><svg viewBox="0 0 24 24"><path d="M3 17.3V21h3.7L17.8 9.9l-3.7-3.7zM20.7 7a1 1 0 0 0 0-1.4l-2.3-2.3a1 1 0 0 0-1.4 0l-1.8 1.8 3.7 3.7z"/></svg></button></header>
+        <ul class="list" id="conv-list"></ul>
+        <div class="empty" id="convs-empty">No messages yet.</div>
+      </aside>
+      <div class="chat" id="chat">
+        <header class="chat-head">
+          <button class="icon-btn back-btn" id="chat-back" title="Back"><svg viewBox="0 0 24 24"><path d="M15.4 7.4 14 6l-6 6 6 6 1.4-1.4L10.8 12z"/></svg></button>
+          <div class="avatar small" id="chat-avatar"></div>
+          <input id="chat-to" class="chat-to" placeholder="To: number" inputmode="tel" autocomplete="off">
+          <div class="chat-name" id="chat-name"></div>
+          <button class="icon-btn" id="chat-call" title="Call"><svg viewBox="0 0 24 24"><path d="M6.6 10.8a15.1 15.1 0 0 0 6.6 6.6l2.2-2.2a1 1 0 0 1 1-.25 11.4 11.4 0 0 0 3.6.6 1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.45.6 3.6a1 1 0 0 1-.25 1z"/></svg></button>
+        </header>
+        <div class="bubbles" id="bubbles"></div>
+        <div class="empty chat-empty" id="chat-empty">Pick a conversation, or start a new one.</div>
+        <form class="composer" id="composer">
+          <textarea id="compose" rows="1" placeholder="Text message"></textarea>
+          <button class="send" title="Send"><svg viewBox="0 0 24 24"><path d="M3 20.5 21 12 3 3.5 3 10l12 2-12 2z"/></svg></button>
+        </form>
+      </div>
+    </section>
+
+    <section id="settings" class="page">
+      <header class="head"><h1>Settings</h1></header>
+      <form class="cards" id="settings-form" autocomplete="off">
+        <div class="card">
+          <h2>SIM</h2>
+          <label>IMSI<input name="imsi" inputmode="numeric" placeholder="001010000000001"></label>
+          <label>Ki<input name="ki" type="password" placeholder="32 hex digits"></label>
+          <label>OPc<input name="opc" type="password" placeholder="32 hex digits"></label>
+          <div class="field">MNC digits
+            <div class="seg"><label><input type="radio" name="mnc_len" value="2"><span>2</span></label><label><input type="radio" name="mnc_len" value="3"><span>3</span></label></div>
+          </div>
+          <p class="hint">Ki and OPc are kept privately on this computer and never shown again.</p>
+          <label class="file secondary">Load an eSIM profile (.der)…<input type="file" id="der" accept=".der,application/octet-stream"></label>
+        </div>
+        <div class="card">
+          <h2>Network</h2>
+          <label>ePDG<input name="epdg" placeholder="name or address"></label>
+          <div class="pair">
+            <label>IKE port<input name="ike_port" type="number" min="1" max="65535"></label>
+            <label>NAT-T port<input name="natt_port" type="number" min="1" max="65535"></label>
+          </div>
+          <label>SMS centre<input name="smsc" inputmode="numeric"></label>
+        </div>
+        <div class="actions">
+          <button class="primary">Save and connect</button>
+          <button type="button" class="secondary" id="reconnect">Reconnect</button>
+          <button type="button" class="danger" id="quit">Quit</button>
+        </div>
+      </form>
+    </section>
+  </main>
+</div>
+
+<div class="call-screen" id="call-screen" hidden>
+  <div class="call-top">
+    <div class="avatar big" id="call-avatar"></div>
+    <div class="call-number" id="call-number"></div>
+    <div class="call-state" id="call-state"></div>
+    <div class="chip" id="call-codec" hidden></div>
+    <div class="warn" id="call-audio" hidden></div>
+  </div>
+  <div class="call-pad" id="call-pad" hidden>
+    <div class="call-typed" id="call-typed"></div>
+    <div class="keys" id="call-keys"></div>
+  </div>
+  <div class="call-tools" id="call-tools" hidden>
+    <button class="tool" id="mute"><span class="disc"><svg viewBox="0 0 24 24"><path class="on" d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11z"/><path class="off" d="M19 11h-1.7c0 .74-.16 1.43-.43 2.05l1.23 1.23c.56-.98.9-2.09.9-3.28zm-4.02.17c0-.06.02-.11.02-.17V5c0-1.66-1.34-3-3-3S9 3.34 9 5v.18l5.98 5.99zM4.27 3 3 4.27l6.01 6.01V11c0 1.66 1.33 3 2.99 3 .22 0 .44-.03.65-.08l1.66 1.66c-.71.33-1.5.52-2.31.52-2.76 0-5.3-2.1-5.3-5.1H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c.91-.13 1.77-.45 2.54-.9L19.73 21 21 19.73 4.27 3z"/></svg></span><span id="mute-label">Mute</span></button>
+    <button class="tool" id="pad"><span class="disc"><svg viewBox="0 0 24 24"><path d="M6 4a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM6 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM6 16a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"/></svg></span><span>Keypad</span></button>
+  </div>
+  <div class="call-actions">
+    <button class="round answer" id="answer" title="Answer"><svg viewBox="0 0 24 24"><path d="M6.6 10.8a15.1 15.1 0 0 0 6.6 6.6l2.2-2.2a1 1 0 0 1 1-.25 11.4 11.4 0 0 0 3.6.6 1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.45.6 3.6a1 1 0 0 1-.25 1z"/></svg></button>
+    <button class="round hangup" id="hangup" title="Hang up"><svg viewBox="0 0 24 24"><path d="M12 9c-1.6 0-3.15.25-4.6.7v3.1a1 1 0 0 1-.56.9 11.5 11.5 0 0 0-2.66 1.85 1 1 0 0 1-1.4 0L.3 13.1a1 1 0 0 1 0-1.4A16.9 16.9 0 0 1 12 7c4.5 0 8.6 1.75 11.7 4.7a1 1 0 0 1 0 1.4l-2.5 2.45a1 1 0 0 1-1.4 0 11.3 11.3 0 0 0-2.66-1.85 1 1 0 0 1-.56-.9v-3.1A15 15 0 0 0 12 9z"/></svg></button>
+  </div>
+</div>
+
+<div class="toast" id="toast" hidden></div>
+<div class="locked" id="locked" hidden>
+  <h1>Open easyims phone from its own link</h1>
+  <p>Run <code>easyims-phone open</code>, or use the address it printed when it started. The link holds the key to this phone.</p>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,146 @@
+//! The phone's settings file: the SIM, the ePDG and the SQN. It holds Ki and OPc, so it's
+//! written mode 0600 on Unix, in a directory of mode 0700.
+
+use super::engine::Config;
+use super::sim::{sqn_from_string, sqn_to_string};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    pub imsi: String,
+    pub ki: String,
+    pub opc: String,
+    /// The ePDG: a name or address.
+    pub epdg: String,
+    /// Its IKE and NAT-T ports: 500 and 4500 unless a lab moved them.
+    pub ike_port: u16,
+    pub natt_port: u16,
+    pub mnc_len: usize,
+    pub smsc: String,
+    /// The SIM's sequence numbers, as a real SIM keeps them.
+    pub sqn: String,
+}
+
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Settings {{ imsi: {}, epdg: {} }}", self.imsi, self.epdg) // never the keys
+    }
+}
+
+impl Settings {
+    pub fn new() -> Settings {
+        Settings { ike_port: 500, natt_port: 4500, mnc_len: 2, smsc: format!("+{}", crate::config::SMS_CENTRE), ..Default::default() }
+    }
+
+    /// Why these settings can't work, if they can't.
+    pub fn problem(&self) -> Option<&'static str> {
+        let hex16 = |s: &str| crate::base::util::unhex(s).is_some_and(|b| b.len() == 16);
+        if !(6..=15).contains(&self.imsi.len()) || !self.imsi.bytes().all(|b| b.is_ascii_digit()) {
+            return Some("the IMSI must be 6 to 15 digits");
+        }
+        if !hex16(&self.ki) {
+            return Some("Ki must be 32 hex digits");
+        }
+        if !hex16(&self.opc) {
+            return Some("OPc must be 32 hex digits");
+        }
+        if self.epdg.trim().is_empty() {
+            return Some("the ePDG address is missing");
+        }
+        if self.mnc_len != 2 && self.mnc_len != 3 {
+            return Some("the MNC has 2 or 3 digits");
+        }
+        let c = self.smsc.trim();
+        let digits = c.strip_prefix('+').unwrap_or(c);
+        if !c.is_empty() && (!(3..=15).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit())) {
+            return Some("the SMS centre is an international number, such as +447700900000");
+        }
+        None
+    }
+
+    /// The SMS centre's international number, without the +. Empty, or 10000 (easyims's
+    /// before it took a real-looking number), mean easyims's.
+    fn centre(&self) -> String {
+        let c = self.smsc.trim();
+        let c = c.strip_prefix('+').unwrap_or(c);
+        if c.is_empty() || c == "10000" { crate::config::SMS_CENTRE.into() } else { c.into() }
+    }
+
+    pub fn config(&self) -> Option<Config> {
+        self.problem().is_none().then(|| Config {
+            imsi: self.imsi.clone(),
+            ki: crate::base::util::unhex(&self.ki).unwrap().try_into().unwrap(),
+            opc: crate::base::util::unhex(&self.opc).unwrap().try_into().unwrap(),
+            mnc_len: self.mnc_len,
+            sqn: sqn_from_string(&self.sqn),
+            smsc: self.centre(),
+        })
+    }
+
+    pub fn set_sqn(&mut self, sqn: &[u64; 32]) {
+        self.sqn = sqn_to_string(sqn);
+    }
+
+    pub fn load(path: &Path) -> Result<Option<Settings>, String> {
+        match std::fs::read_to_string(path) {
+            Ok(s) => {
+                let mut x: Settings = toml::from_str(&s).map_err(|e| format!("{}: {e}", path.display()))?;
+                if x.ike_port == 0 {
+                    x.ike_port = 500;
+                }
+                if x.natt_port == 0 {
+                    x.natt_port = 4500;
+                }
+                Ok(Some(x))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    /// Writes the file privately, replacing it in one step.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let text = toml::to_string(self).map_err(|e| e.to_string())?;
+        write_private(path, text.as_bytes())
+    }
+}
+
+/// Writes a file only its owner can read, in a private directory.
+pub fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty() && !d.exists()) {
+        crate::sim::store::private_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    crate::sim::store::write_private(path, data).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_privately() {
+        let dir = std::env::temp_dir().join(format!("easyims-phone-{}", crate::base::util::hex(&crate::base::crypto::random::<6>())));
+        let path = dir.join("settings.toml");
+        let mut s = Settings::new();
+        (s.imsi, s.ki, s.opc, s.epdg) = ("001010000000001".into(), "00".repeat(16), "11".repeat(16), "epdg.example".into());
+        assert!(s.problem().is_none());
+        let mut sqn = [0; 32];
+        sqn[1] = 33;
+        s.set_sqn(&sqn);
+        s.save(&path).unwrap();
+        let back = Settings::load(&path).unwrap().unwrap();
+        assert!(back == s);
+        assert_eq!(back.config().unwrap().sqn, sqn);
+        assert!(!format!("{back:?}").contains(&"11".repeat(16)), "keys never in Debug");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        s.ki = "zz".into();
+        assert!(s.problem().is_some() && s.config().is_none());
+    }
+}

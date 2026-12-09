@@ -1,0 +1,9 @@
+[package]
+name = "amr"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+description = "AMR (narrowband) and AMR-WB speech codecs in Rust, ported from opencore-amr and vo-amrwbenc"
+
+[dependencies]

@@ -1,0 +1,22 @@
+amr: AMR and AMR-WB speech codecs in Rust, part of Easy IMS.
+
+This crate is a Rust port of opencore-amr 0.1.6 and vo-amrwbenc, and is
+licensed, like them, under the Apache License, Version 2.0 (see LICENSE).
+The port rewrites their C and C++ in Rust; its output is bit-exact with them.
+
+opencore-amr (AMR-NB encoder and decoder, AMR-WB decoder):
+  Copyright (C) 1998-2010 PacketVideo
+  Copyright (C) 2009 Martin Storsjo
+  Portions are derived from the following 3GPP standards:
+    3GPP TS 26.073, ANSI-C code for the Adaptive Multi-Rate (AMR) speech codec
+    3GPP TS 26.173, ANSI-C code for the Adaptive Multi-Rate - Wideband (AMR-WB) speech codec
+    Available from http://www.3gpp.org
+  (C) 2004, 3GPP Organizational Partners (ARIB, ATIS, CCSA, ETSI, TTA, TTC)
+  Permission to distribute, modify and use these files under the standard
+  license terms of the Apache License 2.0 has been obtained from the
+  copyright holder.
+
+vo-amrwbenc (AMR-WB encoder), from its NOTICE file:
+  Additional Codecs
+  These files are Copyright 2003-2010 VisualOn, but released under the
+  Apache2 License.

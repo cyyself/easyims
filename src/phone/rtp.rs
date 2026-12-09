@@ -1,0 +1,450 @@
+//! RTP (RFC 3550) carrying AMR and AMR-WB (RFC 4867), a jitter buffer, and the codecs.
+//!
+//! Sound inside the phone is always 16 kHz, 20 ms frames of 320 samples. AMR (8 kHz) is
+//! resampled at the edge.
+
+use super::sdp::Codec;
+use std::collections::BTreeMap;
+
+pub const FRAME: usize = 320;
+
+/// Speech bits per frame type.
+fn bits(wb: bool, ft: u8) -> usize {
+    if wb { amr::wb::bits(ft) } else { amr::nb::bits(ft) }
+}
+
+/// Packs one frame (CMR 15: no request) in either payload format.
+pub fn pack(octet_align: bool, wb: bool, ft: u8, speech: &[u8]) -> Vec<u8> {
+    let n = bits(wb, ft);
+    if octet_align {
+        let mut out = vec![0xf0, ft << 3 | 0x04];
+        out.extend(&speech[..n.div_ceil(8).min(speech.len())]);
+        return out;
+    }
+    // bandwidth-efficient: CMR(4) F(1) FT(4) Q(1), then the bits
+    let mut w = BitWriter::default();
+    w.put(15, 4);
+    w.put(0, 1);
+    w.put(ft as u32, 4);
+    w.put(1, 1);
+    for i in 0..n {
+        w.put((speech.get(i / 8).copied().unwrap_or(0) >> (7 - i % 8)) as u32 & 1, 1);
+    }
+    w.out
+}
+
+/// Frames in a payload: (frame type, good, speech bits). None if it's malformed.
+pub fn unpack(octet_align: bool, wb: bool, p: &[u8]) -> Option<Vec<(u8, bool, Vec<u8>)>> {
+    let mut toc = vec![];
+    let mut frames = vec![];
+    if octet_align {
+        let mut i = 1;
+        loop {
+            let t = *p.get(i)?;
+            i += 1;
+            toc.push(((t >> 3) & 15, t & 4 != 0));
+            if t & 0x80 == 0 || toc.len() > 12 {
+                break;
+            }
+        }
+        for (ft, q) in toc {
+            let n = bits(wb, ft).div_ceil(8);
+            frames.push((ft, q, p.get(i..i + n)?.to_vec()));
+            i += n;
+        }
+        return Some(frames);
+    }
+    let mut r = BitReader { d: p, at: 0 };
+    r.get(4)?;
+    loop {
+        let (f, ft, q) = (r.get(1)?, r.get(4)? as u8, r.get(1)? == 1);
+        toc.push((ft, q));
+        if f == 0 || toc.len() > 12 {
+            break;
+        }
+    }
+    for (ft, q) in toc {
+        let n = bits(wb, ft);
+        let mut w = BitWriter::default();
+        for _ in 0..n {
+            w.put(r.get(1)?, 1);
+        }
+        frames.push((ft, q, w.out));
+    }
+    Some(frames)
+}
+
+#[derive(Default)]
+struct BitWriter {
+    out: Vec<u8>,
+    n: usize,
+}
+
+impl BitWriter {
+    fn put(&mut self, v: u32, bits: usize) {
+        for i in (0..bits).rev() {
+            if self.n % 8 == 0 {
+                self.out.push(0);
+            }
+            if v >> i & 1 == 1 {
+                *self.out.last_mut().unwrap() |= 0x80 >> (self.n % 8);
+            }
+            self.n += 1;
+        }
+    }
+}
+
+struct BitReader<'a> {
+    d: &'a [u8],
+    at: usize,
+}
+
+impl BitReader<'_> {
+    fn get(&mut self, bits: usize) -> Option<u32> {
+        let mut v = 0;
+        for _ in 0..bits {
+            let b = self.d.get(self.at / 8)? >> (7 - self.at % 8) & 1;
+            v = v << 1 | b as u32;
+            self.at += 1;
+        }
+        Some(v)
+    }
+}
+
+/// Fields of an RTP packet that we use.
+pub struct Rtp<'a> {
+    pub pt: u8,
+    pub seq: u16,
+    pub ts: u32,
+    pub ssrc: u32,
+    pub payload: &'a [u8],
+}
+
+pub fn parse(d: &[u8]) -> Option<Rtp<'_>> {
+    if d.len() < 12 || d[0] >> 6 != 2 {
+        return None;
+    }
+    let mut at = 12 + (d[0] & 15) as usize * 4;
+    if d[0] & 0x10 != 0 {
+        let n = u16::from_be_bytes([*d.get(at + 2)?, *d.get(at + 3)?]) as usize;
+        at += 4 + n * 4;
+    }
+    let mut end = d.len();
+    if d[0] & 0x20 != 0 {
+        end = end.checked_sub(*d.last()? as usize)?;
+    }
+    Some(Rtp {
+        pt: d[1] & 0x7f,
+        seq: u16::from_be_bytes([d[2], d[3]]),
+        ts: u32::from_be_bytes(d[4..8].try_into().unwrap()),
+        ssrc: u32::from_be_bytes(d[8..12].try_into().unwrap()),
+        payload: d.get(at..end)?,
+    })
+}
+
+pub fn build(pt: u8, marker: bool, seq: u16, ts: u32, ssrc: u32, payload: &[u8]) -> Vec<u8> {
+    let mut v = vec![0x80, pt | if marker { 0x80 } else { 0 }];
+    v.extend(seq.to_be_bytes());
+    v.extend(ts.to_be_bytes());
+    v.extend(ssrc.to_be_bytes());
+    v.extend(payload);
+    v
+}
+
+enum Enc {
+    Nb(amr::nb::Encoder),
+    Wb(amr::wb::Encoder),
+}
+
+enum Dec {
+    Nb(amr::nb::Decoder),
+    Wb(amr::wb::Decoder),
+}
+
+/// Halves the rate: an average of pairs, which is enough for speech going to 8 kHz.
+fn down(pcm: &[i16; FRAME], prev: &mut i16) -> [i16; 160] {
+    let mut out = [0; 160];
+    for i in 0..160 {
+        let (a, b) = (pcm[2 * i] as i32, pcm[2 * i + 1] as i32);
+        let before = if i == 0 { *prev as i32 } else { pcm[2 * i - 1] as i32 };
+        out[i] = ((before + 2 * a + b) / 4) as i16;
+    }
+    *prev = pcm[FRAME - 1];
+    out
+}
+
+/// Doubles the rate by linear interpolation.
+fn up(pcm: &[i16; 160], prev: &mut i16) -> [i16; FRAME] {
+    let mut out = [0; FRAME];
+    for i in 0..160 {
+        let before = if i == 0 { *prev } else { pcm[i - 1] };
+        out[2 * i] = ((before as i32 + pcm[i] as i32) / 2) as i16;
+        out[2 * i + 1] = pcm[i];
+    }
+    *prev = pcm[159];
+    out
+}
+
+/// One call's audio: encodes what we say, buffers and decodes what we hear.
+pub struct Stream {
+    pub codec: Codec,
+    enc: Enc,
+    dec: Dec,
+    seq: u16,
+    ts: u32,
+    ssrc: u32,
+    down_prev: i16,
+    up_prev: i16,
+    /// Received frames by their timestamp in frames: (type, good, bits).
+    buffer: BTreeMap<u64, (u8, bool, Vec<u8>)>,
+    /// Their timestamp, unwrapped to 64 bits, as of the last packet.
+    last_ts: Option<(u32, u64)>,
+    /// The next frame to play, once playing.
+    play: Option<u64>,
+    /// Frames to keep before playing: 3 (60 ms), growing to 10 when packets come late.
+    depth: u64,
+    pub received: u64,
+    pub lost: u64,
+    /// Keys pressed, waiting to be sent as tones (RFC 4733 events 0-11).
+    keys: std::collections::VecDeque<u8>,
+    /// The tone being sent: its event, the timestamp it started at, and packets sent so far.
+    tone: Option<(u8, u32, u16)>,
+    /// Frames of speech to send before the next tone.
+    rest: u8,
+}
+
+/// A tone lasts 5 frames (100 ms); its end is sent 3 times; then 3 frames (60 ms) of speech.
+const TONE: u16 = 5;
+const ENDS: u16 = 3;
+const REST: u8 = 3;
+
+/// The RFC 4733 event for a key.
+pub fn event(key: char) -> Option<u8> {
+    match key {
+        '0'..='9' => Some(key as u8 - b'0'),
+        '*' => Some(10),
+        '#' => Some(11),
+        _ => None,
+    }
+}
+
+impl Stream {
+    pub fn new(codec: Codec) -> Stream {
+        let (enc, dec) = if codec.wb {
+            (Enc::Wb(amr::wb::Encoder::new(false)), Dec::Wb(amr::wb::Decoder::new()))
+        } else {
+            (Enc::Nb(amr::nb::Encoder::new(false)), Dec::Nb(amr::nb::Decoder::new()))
+        };
+        let r = crate::base::crypto::random::<10>();
+        Stream {
+            codec, enc, dec, seq: u16::from_be_bytes([r[0], r[1]]), ts: u32::from_be_bytes(r[2..6].try_into().unwrap()),
+            ssrc: u32::from_be_bytes(r[6..10].try_into().unwrap()), down_prev: 0, up_prev: 0, buffer: BTreeMap::new(),
+            last_ts: None, play: None, depth: 3, received: 0, lost: 0,
+            keys: Default::default(), tone: None, rest: 0,
+        }
+    }
+
+    fn samples(&self) -> u32 {
+        if self.codec.wb { 320 } else { 160 }
+    }
+
+    /// Queues a key's tone, sent in place of speech. False without telephone-event.
+    pub fn press(&mut self, event: u8) -> bool {
+        if self.codec.dtmf.is_none() || event > 15 || self.keys.len() >= 32 {
+            return false;
+        }
+        self.keys.push_back(event);
+        true
+    }
+
+    /// A telephone-event packet in place of this frame's speech, while a tone is due.
+    fn tone(&mut self) -> Option<Vec<u8>> {
+        let pt = self.codec.dtmf?;
+        if self.tone.is_none() {
+            if self.rest > 0 {
+                self.rest -= 1;
+                return None;
+            }
+            self.tone = Some((self.keys.pop_front()?, self.ts, 0));
+        }
+        let samples = self.samples();
+        let (event, start, sent) = self.tone.as_mut()?;
+        *sent += 1;
+        let (n, event, start) = (*sent, *event, *start);
+        // the duration so far, in the codec's clock; the end packet says the whole length
+        let duration = (n.min(TONE) as u32 * samples) as u16;
+        let end = n >= TONE;
+        let payload = [event, if end { 0x80 } else { 0 } | 10, (duration >> 8) as u8, duration as u8];
+        let p = build(pt, n == 1, self.seq, start, self.ssrc, &payload);
+        self.seq = self.seq.wrapping_add(1);
+        self.ts = self.ts.wrapping_add(samples);
+        if n >= TONE + ENDS - 1 {
+            (self.tone, self.rest) = (None, REST);
+        }
+        Some(p)
+    }
+
+    /// One RTP packet for 20 ms of sound: speech, or a key's tone.
+    pub fn encode(&mut self, pcm: &[i16; FRAME]) -> Vec<u8> {
+        if let Some(p) = self.tone() {
+            return p;
+        }
+        let (ft, bits) = match &mut self.enc {
+            Enc::Wb(e) => e.encode(self.codec.mode, pcm),
+            Enc::Nb(e) => {
+                let half = down(pcm, &mut self.down_prev);
+                e.encode(self.codec.mode, &half)
+            }
+        };
+        let p = build(self.codec.pt, self.seq == 0, self.seq, self.ts, self.ssrc, &pack(self.codec.octet_align, self.codec.wb, ft, &bits));
+        self.seq = self.seq.wrapping_add(1);
+        self.ts = self.ts.wrapping_add(self.samples());
+        p
+    }
+
+    /// Takes a received RTP packet.
+    pub fn receive(&mut self, d: &[u8]) {
+        let Some(r) = parse(d) else { return };
+        if r.pt != self.codec.pt {
+            return; // telephone-event, comfort noise of another kind: not for the speaker
+        }
+        let Some(frames) = unpack(self.codec.octet_align, self.codec.wb, r.payload) else { return };
+        let step = self.samples() as u64;
+        let ts = match self.last_ts {
+            None => r.ts as u64 + (1 << 32),
+            Some((last, at)) => (at as i64 + (r.ts.wrapping_sub(last) as i32) as i64) as u64,
+        };
+        self.last_ts = Some((r.ts, ts));
+        let first = ts / step;
+        if self.play.is_some_and(|p| first + frames.len() as u64 <= p) {
+            // too late: next time, keep more
+            self.depth = (self.depth + 1).min(10);
+            return;
+        }
+        for (i, f) in frames.into_iter().enumerate() {
+            if self.buffer.len() < 50 {
+                self.buffer.insert(first + i as u64, f);
+                self.received += 1;
+            }
+        }
+    }
+
+    /// The next 20 ms to play, every 20 ms. Silence until enough has arrived.
+    pub fn next(&mut self) -> [i16; FRAME] {
+        let mut out = [0; FRAME];
+        let next = match self.play {
+            Some(p) => p,
+            None => {
+                let (Some(lo), Some(hi)) = (self.buffer.keys().next(), self.buffer.keys().last()) else { return out };
+                if hi - lo + 1 < self.depth {
+                    return out;
+                }
+                *lo
+            }
+        };
+        // far behind (the other side restarted, or we stalled): start again
+        if self.buffer.keys().next().is_some_and(|k| *k > next + 50) || self.buffer.keys().last().is_some_and(|k| *k + 100 < next) {
+            self.play = None;
+            self.buffer.clear();
+            return out;
+        }
+        self.play = Some(next + 1);
+        let frame = self.buffer.remove(&next);
+        if frame.is_none() {
+            if self.buffer.is_empty() {
+                // nothing at all: let it fill up again
+                self.play = None;
+            }
+            self.lost += 1;
+        }
+        let f = frame.as_ref().filter(|f| f.1).map(|f| (f.0, &f.2[..]));
+        match &mut self.dec {
+            Dec::Wb(d) => d.decode(f, &mut out),
+            Dec::Nb(d) => {
+                let mut half = [0; 160];
+                d.decode(f, &mut half);
+                out = up(&half, &mut self.up_prev);
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Keys go as RFC 4733 events in place of speech: 100 ms each, the end sent three times.
+    #[test]
+    fn keys_as_tones() {
+        let codec = crate::phone::sdp::Codec { wb: true, pt: 116, octet_align: false, mode: 8, dtmf: Some(105), fmtp: String::new() };
+        let mut s = Stream::new(codec.clone());
+        assert!(s.press(event('5').unwrap()) && s.press(event('#').unwrap()));
+        assert!(!s.press(16));
+        let packets: Vec<Vec<u8>> = (0..20).map(|_| s.encode(&[0; FRAME])).collect();
+        let p: Vec<Rtp> = packets.iter().map(|d| parse(d).unwrap()).collect();
+        let tone = |i: usize| (p[i].pt, p[i].payload[0], p[i].payload[1] & 0x80 != 0, u16::from_be_bytes([p[i].payload[2], p[i].payload[3]]));
+        // '5': seven packets on one timestamp, the first marked, the duration growing to 100 ms
+        for i in 0..7 {
+            assert_eq!(p[i].ts, p[0].ts);
+            assert_eq!(p[i].seq, p[0].seq.wrapping_add(i as u16));
+        }
+        let marked = |i: usize| packets[i][1] & 0x80 != 0;
+        assert!(marked(0) && !marked(1));
+        assert_eq!(tone(0), (105, 5, false, 320));
+        assert_eq!(tone(3), (105, 5, false, 1280));
+        for i in 4..7 {
+            assert_eq!(tone(i), (105, 5, true, 1600));
+        }
+        // then speech, then '#' on a later timestamp
+        for i in 7..10 {
+            assert_eq!(p[i].pt, 116);
+        }
+        assert_eq!(tone(10), (105, 11, false, 320));
+        assert_eq!(p[10].ts, p[0].ts.wrapping_add(10 * 320));
+        assert!(marked(10));
+        assert_eq!(p[17].pt, 116);
+        // without telephone-event, no tones
+        let mut plain = Stream::new(crate::phone::sdp::Codec { dtmf: None, ..codec });
+        assert!(!plain.press(1));
+        assert_eq!(event('A'), None);
+    }
+
+    #[test]
+    fn both_payload_formats() {
+        for wb in [false, true] {
+            for oa in [false, true] {
+                for ft in 0..if wb { 9 } else { 8 } {
+                    let n = bits(wb, ft);
+                    let speech: Vec<u8> = (0..n.div_ceil(8)).map(|i| (i * 37 + 11) as u8).collect();
+                    let mut speech = speech;
+                    if n % 8 != 0 {
+                        let last = speech.len() - 1;
+                        speech[last] &= 0xff << (8 - n % 8);
+                    }
+                    let p = pack(oa, wb, ft, &speech);
+                    assert_eq!(unpack(oa, wb, &p).unwrap(), [(ft, true, speech.clone())], "wb {wb} oa {oa} ft {ft}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn payload_garbage() {
+        let mut seed = 3u32;
+        for _ in 0..20000 {
+            let n = (seed >> 24) as usize % 80;
+            let d: Vec<u8> = (0..n).map(|_| { seed = seed.wrapping_mul(1103515245).wrapping_add(12345); (seed >> 16) as u8 }).collect();
+            let _ = unpack(false, true, &d);
+            let _ = unpack(true, false, &d);
+            let _ = parse(&d);
+        }
+    }
+
+    #[test]
+    fn rtp_round_trip() {
+        let p = build(104, true, 7, 320, 9, b"abc");
+        let r = parse(&p).unwrap();
+        assert_eq!((r.pt, r.seq, r.ts, r.ssrc, r.payload), (104, 7, 320, 9, &b"abc"[..]));
+    }
+}

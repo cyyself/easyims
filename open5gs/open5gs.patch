@@ -1,0 +1,1252 @@
+diff --git a/lib/dbi/session.c b/lib/dbi/session.c
+index 3b60aad..6c32d28 100644
+--- a/lib/dbi/session.c
++++ b/lib/dbi/session.c
+@@ -35,6 +35,8 @@ int ogs_dbi_session_data(
+     const char *utf8 = NULL;
+     uint32_t length = 0;
+     bool found = false;
++    bool wildcard_found = false, wildcard_used = false; /* LOCAL PATCH: wildcard APN session */
++    bson_iter_t wildcard_iter;
+ 
+     ogs_session_t *session = NULL;
+ 
+@@ -127,7 +129,13 @@ int ogs_dbi_session_data(
+                         if (!strcmp(child4_key, OGS_NAME_STRING) &&
+                             BSON_ITER_HOLDS_UTF8(&child4_iter)) {
+                             utf8 = bson_iter_utf8(&child4_iter, &length);
+-                            if (ogs_strncasecmp(utf8, dnn, length) == 0) {
++                            if (length == 1 && utf8[0] == '*') {
++                                /* remember "*", use it only if nothing else matches */
++                                if (!wildcard_found) {
++                                    wildcard_iter = child3_iter;
++                                    wildcard_found = true;
++                                }
++                            } else if (ogs_strncasecmp(utf8, dnn, length) == 0) {
+                                 found = true;
+                                 goto done;
+                             }
+@@ -139,6 +147,12 @@ int ogs_dbi_session_data(
+     }
+ 
+ done:
++    if (found == false && wildcard_found == true) {
++        child3_iter = wildcard_iter;
++        found = true;
++        wildcard_used = true;
++        ogs_info("[%s] DNN[%s] using wildcard APN session data", supi, dnn);
++    }
+     if (found == false) {
+         ogs_error("Cannot find SUPI[%s] S_NSSAI[SST:%d SD:0x%x] DNN[%s] in DB",
+                 supi,
+@@ -159,7 +173,7 @@ done:
+             utf8 = bson_iter_utf8(&child4_iter, &length);
+             if (session->name)
+                 ogs_free(session->name);
+-            session->name = ogs_strndup(utf8, length);
++            session->name = wildcard_used ? ogs_strdup(dnn) : ogs_strndup(utf8, length);
+             ogs_assert(session->name);
+         } else if (!strcmp(child4_key, OGS_TYPE_STRING) &&
+             BSON_ITER_HOLDS_INT32(&child4_iter)) {
+diff --git a/lib/proto/types.h b/lib/proto/types.h
+index 34655f3..54a1af1 100644
+--- a/lib/proto/types.h
++++ b/lib/proto/types.h
+@@ -28,7 +28,7 @@
+ extern "C" {
+ #endif /* __cplusplus */
+ 
+-#define OGS_MAX_NUM_OF_SESS             4   /* Num of APN(Session) per UE */
++#define OGS_MAX_NUM_OF_SESS             8   /* Num of APN(Session) per UE (LOCAL PATCH: was 4) */
+ #define OGS_MAX_NUM_OF_BEARER           4   /* Num of Bearer per Session */
+ #define OGS_BEARER_PER_UE               8   /* Num of Bearer per UE */
+ #define OGS_MAX_NUM_OF_GTPU_BUFFER      64  /* Num of GTPU Buffer per UE */
+diff --git a/src/hss/hss-context.c b/src/hss/hss-context.c
+index eab40bb..90ed3c5 100644
+--- a/src/hss/hss-context.c
++++ b/src/hss/hss-context.c
+@@ -1053,7 +1053,8 @@ void hss_cx_associate_msisdn(
+         hss_cx_associate_identity(user_name, public_identity);
+         ogs_free(public_identity);
+ 
+-        public_identity = ogs_msprintf("tel:+%s", ims_data->msisdn[i].bcd);
++        /* LOCAL PATCH: short private numbers, looked up without "+" */
++        public_identity = ogs_msprintf("tel:%s", ims_data->msisdn[i].bcd);
+         ogs_assert(public_identity);
+         hss_cx_associate_identity(user_name, public_identity);
+         ogs_free(public_identity);
+diff --git a/src/mme/mme-context.c b/src/mme/mme-context.c
+index 0948588..55b1ae2 100644
+--- a/src/mme/mme-context.c
++++ b/src/mme/mme-context.c
+@@ -5937,6 +5937,7 @@ void mme_session_remove_all(mme_ue_t *mme_ue)
+ ogs_session_t *mme_session_find_by_apn(mme_ue_t *mme_ue, const char *apn)
+ {
+     ogs_session_t *session = NULL;
++    ogs_session_t *wildcard = NULL;
+     int i = 0;
+ 
+     ogs_assert(mme_ue);
+@@ -5948,9 +5949,32 @@ ogs_session_t *mme_session_find_by_apn(mme_ue_t *mme_ue, const char *apn)
+         ogs_assert(session->name);
+         if (ogs_strcasecmp(session->name, apn) == 0)
+             return session;
++        if (!wildcard && strcmp(session->name, "*") == 0)
++            wildcard = session;
+     }
+ 
+-    return NULL;
++    /* LOCAL PATCH: wildcard APN ("*") support.
++     * No exact match: if the subscription has a "*" APN, clone it under the
++     * APN the UE requested so SMF/UE see the real APN name. */
++    if (!wildcard || strcmp(apn, "*") == 0)
++        return NULL;
++
++    if (mme_ue->num_of_session >= OGS_MAX_NUM_OF_SESS) {
++        ogs_warn("[%s] APN[%s] wildcard: no free session slot (max %d)",
++                mme_ue->imsi_bcd, apn, OGS_MAX_NUM_OF_SESS);
++        return NULL;
++    }
++
++    session = &mme_ue->session[mme_ue->num_of_session];
++    memcpy(session, wildcard, sizeof(*session));
++    session->name = ogs_strdup(apn);
++    ogs_assert(session->name);
++    session->ipv4_framed_routes = NULL;
++    session->ipv6_framed_routes = NULL;
++    mme_ue->num_of_session++;
++
++    ogs_info("[%s] APN[%s] accepted via wildcard APN", mme_ue->imsi_bcd, apn);
++    return session;
+ }
+ 
+ ogs_session_t *mme_default_session(mme_ue_t *mme_ue)
+diff --git a/src/mme/s1ap-build.c b/src/mme/s1ap-build.c
+index f0d00d6..2e21431 100644
+--- a/src/mme/s1ap-build.c
++++ b/src/mme/s1ap-build.c
+@@ -1648,6 +1648,9 @@ ogs_pkbuf_t *s1ap_build_e_rab_release_command(
+ 
+     mme_ue_t *mme_ue = NULL;
+     enb_ue_t *enb_ue = NULL;
++    mme_sess_t *sess = NULL;
++    mme_bearer_t *release = NULL;
++    bool pdn_release = false;
+ 
+     ogs_assert(esmbuf);
+     ogs_assert(bearer);
+@@ -1760,27 +1763,49 @@ ogs_pkbuf_t *s1ap_build_e_rab_release_command(
+                 mme_ue->ambr.downlink);
+     }
+ 
+-    item = CALLOC(1, sizeof(*item));
+-    ogs_assert(item);
+-    ASN_SEQUENCE_ADD(E_RABList, item);
++    /*
++     * Deactivating the default bearer releases the whole PDN connection
++     * (TS 24.301 6.4.4): list its dedicated bearers as well, or the eNB
++     * keeps their E-RABs and rejects the EBIs when they are set up again
++     * (multiple-E-RAB-ID-instances).
++     */
++    sess = mme_sess_find_by_id(bearer->sess_id);
++    ogs_assert(sess);
++    pdn_release = (mme_default_bearer_in_sess(sess) == bearer);
++    release = pdn_release ? ogs_list_first(&sess->bearer_list) : bearer;
++
++    while (release) {
++        /* A dedicated bearer the eNB never set up has no E-RAB there */
++        if (release != bearer && !MME_HAVE_ENB_S1U_PATH(release) &&
++            !release->e_rab_setup_request_pending) {
++            release = pdn_release ? ogs_list_next(release) : NULL;
++            continue;
++        }
+ 
+-    item->id = S1AP_ProtocolIE_ID_id_E_RABItem;
+-    item->criticality = S1AP_Criticality_ignore;
+-    item->value.present = S1AP_E_RABItemIEs__value_PR_E_RABItem;
++        item = CALLOC(1, sizeof(*item));
++        ogs_assert(item);
++        ASN_SEQUENCE_ADD(E_RABList, item);
+ 
+-    item->value.choice.E_RABItem =
+-        CALLOC(1, sizeof(*e_rab));
+-    e_rab = item->value.choice.E_RABItem;
+-    ogs_assert(e_rab);
++        item->id = S1AP_ProtocolIE_ID_id_E_RABItem;
++        item->criticality = S1AP_Criticality_ignore;
++        item->value.present = S1AP_E_RABItemIEs__value_PR_E_RABItem;
+ 
+-    e_rab->e_RAB_ID = bearer->ebi;
+-    e_rab->cause = CALLOC(1, sizeof(*e_rab->cause));
+-    ogs_assert(e_rab->cause);
+-    e_rab->cause->present = group;
+-    e_rab->cause->choice.radioNetwork = cause;
++        item->value.choice.E_RABItem =
++            CALLOC(1, sizeof(*e_rab));
++        e_rab = item->value.choice.E_RABItem;
++        ogs_assert(e_rab);
+ 
+-    ogs_debug("    EBI[%d] Gruop[%d] Cause[%d]",
+-            bearer->ebi, group, (int)cause);
++        e_rab->e_RAB_ID = release->ebi;
++        e_rab->cause = CALLOC(1, sizeof(*e_rab->cause));
++        ogs_assert(e_rab->cause);
++        e_rab->cause->present = group;
++        e_rab->cause->choice.radioNetwork = cause;
++
++        ogs_debug("    EBI[%d] Group[%d] Cause[%d]",
++                release->ebi, group, (int)cause);
++
++        release = pdn_release ? ogs_list_next(release) : NULL;
++    }
+ 
+     nasPdu->size = esmbuf->len;
+     nasPdu->buf = CALLOC(nasPdu->size, sizeof(uint8_t));
+diff --git a/src/pcrf/pcrf-context.c b/src/pcrf/pcrf-context.c
+index 86b2135..03ef78c 100644
+--- a/src/pcrf/pcrf-context.c
++++ b/src/pcrf/pcrf-context.c
+@@ -591,6 +591,29 @@ static void sess_set(const void *key, int klen, const uint8_t *sid)
+         ogs_free(old_sid);
+ }
+ 
++/* Remove the entry only if it still belongs to the Session-Id */
++static void sess_unset(const void *key, int klen, const uint8_t *sid)
++{
++    char *old_sid = NULL;
++
++    ogs_assert(key);
++    ogs_assert(sid);
++    ogs_assert(self.ip_hash);
++
++    ogs_thread_mutex_lock(&self.hash_lock);
++
++    old_sid = ogs_hash_get(self.ip_hash, key, klen);
++    if (old_sid && strcmp(old_sid, (const char *)sid) == 0)
++        ogs_hash_set(self.ip_hash, key, klen, NULL);
++    else
++        old_sid = NULL;
++
++    ogs_thread_mutex_unlock(&self.hash_lock);
++
++    if (old_sid)
++        ogs_free(old_sid);
++}
++
+ static uint8_t *sess_find(const void *key, int klen)
+ {
+     char *sid = NULL;
+@@ -621,6 +644,16 @@ void pcrf_sess_set_ipv6(const void *key, uint8_t *sid)
+     sess_set(key, OGS_IPV6_DEFAULT_PREFIX_LEN >> 3, sid);
+ }
+ 
++void pcrf_sess_unset_ipv4(const void *key, uint8_t *sid)
++{
++    sess_unset(key, OGS_IPV4_LEN, sid);
++}
++
++void pcrf_sess_unset_ipv6(const void *key, uint8_t *sid)
++{
++    sess_unset(key, OGS_IPV6_DEFAULT_PREFIX_LEN >> 3, sid);
++}
++
+ uint8_t *pcrf_sess_find_by_ipv4(const void *key)
+ {
+     return sess_find(key, OGS_IPV4_LEN);
+diff --git a/src/pcrf/pcrf-context.h b/src/pcrf/pcrf-context.h
+index b2d54a5..8534ad4 100644
+--- a/src/pcrf/pcrf-context.h
++++ b/src/pcrf/pcrf-context.h
+@@ -59,6 +59,8 @@ int pcrf_db_qos_data(char *imsi_bcd, char *apn,
+ 
+ void pcrf_sess_set_ipv4(const void *key, uint8_t *sid);
+ void pcrf_sess_set_ipv6(const void *key, uint8_t *sid);
++void pcrf_sess_unset_ipv4(const void *key, uint8_t *sid);
++void pcrf_sess_unset_ipv6(const void *key, uint8_t *sid);
+ /* Both return a copy of the Session-Id; the caller must free it */
+ uint8_t *pcrf_sess_find_by_ipv4(const void *key);
+ uint8_t *pcrf_sess_find_by_ipv6(const void *key);
+diff --git a/src/pcrf/pcrf-fd-path.h b/src/pcrf/pcrf-fd-path.h
+index 01d4a88..5aa4a44 100644
+--- a/src/pcrf/pcrf-fd-path.h
++++ b/src/pcrf/pcrf-fd-path.h
+@@ -67,6 +67,7 @@ void pcrf_rx_final(void);
+ 
+ int pcrf_gx_send_rar(
+         uint8_t *gx_sid, uint8_t *rx_sid, ogs_diam_rx_message_t *rx_message);
++int pcrf_rx_update_gx_sid(uint8_t *rx_sid, uint8_t *gx_sid);
+ int pcrf_rx_send_asr(
+         uint8_t *rx_sid, uint32_t abort_cause);
+ 
+diff --git a/src/pcrf/pcrf-gx-path.c b/src/pcrf/pcrf-gx-path.c
+index e287f71..d0ab4e4 100644
+--- a/src/pcrf/pcrf-gx-path.c
++++ b/src/pcrf/pcrf-gx-path.c
+@@ -211,6 +211,304 @@ static struct rx_sess_state *find_rx_state(struct sess_state *gx, os0_t sid)
+     return NULL;
+ }
+ 
++/*
++ * Complete a Re-Auth-Request (Origin, Destination, Auth-Application-Id,
++ * Re-Auth-Request-Type), store the Gx session state back and send it.
++ */
++static void gx_rar_send(struct msg **req,
++        struct session *session, struct sess_state **sess_data)
++{
++    int ret;
++    struct avp *avp = NULL;
++    union avp_value val;
++    struct sess_state *svg = NULL;
++
++    ogs_assert(req);
++    ogs_assert(session);
++    ogs_assert(sess_data);
++    ogs_assert(*sess_data);
++
++    /* Set Origin-Host & Origin-Realm */
++    ret = fd_msg_add_origin(*req, 0);
++    ogs_assert(ret == 0);
++
++    /* Set the Destination-Host AVP */
++    ret = fd_msg_avp_new(ogs_diam_destination_host, 0, &avp);
++    ogs_assert(ret == 0);
++    val.os.data = (*sess_data)->peer_host;
++    val.os.len  = strlen((char *)(*sess_data)->peer_host);
++    ret = fd_msg_avp_setvalue(avp, &val);
++    ogs_assert(ret == 0);
++    ret = fd_msg_avp_add(*req, MSG_BRW_LAST_CHILD, avp);
++    ogs_assert(ret == 0);
++
++    /* Set the Destination-Realm AVP */
++    ret = fd_msg_avp_new(ogs_diam_destination_realm, 0, &avp);
++    ogs_assert(ret == 0);
++    val.os.data = (unsigned char *)(fd_g_config->cnf_diamrlm);
++    val.os.len  = strlen(fd_g_config->cnf_diamrlm);
++    ret = fd_msg_avp_setvalue(avp, &val);
++    ogs_assert(ret == 0);
++    ret = fd_msg_avp_add(*req, MSG_BRW_LAST_CHILD, avp);
++    ogs_assert(ret == 0);
++
++    /* Set the Auth-Application-Id AVP */
++    ret = fd_msg_avp_new(ogs_diam_auth_application_id, 0, &avp);
++    ogs_assert(ret == 0);
++    val.i32 = OGS_DIAM_GX_APPLICATION_ID;
++    ret = fd_msg_avp_setvalue(avp, &val);
++    ogs_assert(ret == 0);
++    ret = fd_msg_avp_add(*req, MSG_BRW_LAST_CHILD, avp);
++    ogs_assert(ret == 0);
++
++    /* Set the Re-Auth-Request-Type */
++    ret = fd_msg_avp_new(ogs_diam_re_auth_request_type, 0, &avp);
++    ogs_assert(ret == 0);
++    val.i32 = OGS_DIAM_RE_AUTH_REQUEST_TYPE_AUTHORIZE_ONLY;
++    ret = fd_msg_avp_setvalue(avp, &val);
++    ogs_assert(ret == 0);
++    ret = fd_msg_avp_add(*req, MSG_BRW_LAST_CHILD, avp);
++    ogs_assert(ret == 0);
++
++    ret = clock_gettime(CLOCK_REALTIME, &(*sess_data)->ts);
++    ogs_assert(ret == 0);
++
++    /* Keep a pointer to the session data for debug purpose,
++     * in real life we would not need it */
++    svg = *sess_data;
++
++    /* Store this value in the session */
++    ret = fd_sess_state_store(pcrf_gx_reg, session, sess_data);
++    ogs_assert(ret == 0);
++    ogs_assert(*sess_data == NULL);
++
++    /* Send the request */
++    ret = fd_msg_send(req, pcrf_gx_raa_cb, svg);
++    ogs_assert(ret == 0);
++
++    /* Increment the counter */
++    OGS_DIAM_STATS_MTX(
++        OGS_DIAM_STATS_INC(nb_sent);
++        PCRF_DIAM_PRIV_STATS_INC(gx.tx_rar);
++    )
++}
++
++/* The other Gx session bound to the UE IP of gx, as a copy to free */
++static char *find_other_gx_sid(struct sess_state *gx)
++{
++    char *sid = NULL;
++
++    if (gx->ipv6) {
++        sid = (char *)pcrf_sess_find_by_ipv6(gx->addr6);
++        if (sid && strcmp(sid, (char *)gx->sid) == 0) {
++            ogs_free(sid);
++            sid = NULL;
++        }
++    }
++    if (!sid && gx->ipv4) {
++        sid = (char *)pcrf_sess_find_by_ipv4(&gx->addr);
++        if (sid && strcmp(sid, (char *)gx->sid) == 0) {
++            ogs_free(sid);
++            sid = NULL;
++        }
++    }
++
++    return sid;
++}
++
++/*
++ * Add a PCC rule to the Charging-Rule-Install of a Re-Auth-Request on the
++ * Gx session, creating the request on first use. The request holds a
++ * message reference on the session.
++ */
++static void rar_add_rule(struct msg **req, struct avp **install,
++        char *sid, struct session *session, ogs_pcc_rule_t *pcc_rule)
++{
++    int ret;
++
++    if (!*req) {
++        struct msg_hdr *h = NULL;
++
++        ret = fd_msg_new(ogs_diam_gx_cmd_rar, MSGFL_ALLOC_ETEID, req);
++        ogs_assert(ret == 0);
++        ret = fd_msg_hdr(*req, &h);
++        ogs_assert(ret == 0);
++        h->msg_appl = OGS_DIAM_GX_APPLICATION_ID;
++
++        ret = ogs_diam_message_session_id_set(*req, (os0_t)sid, strlen(sid));
++        ogs_assert(ret == 0);
++        ret = fd_sess_ref_msg(session);
++        ogs_assert(ret == 0);
++        ret = fd_msg_sess_set(*req, session);
++        ogs_assert(ret == 0);
++    }
++    if (!*install) {
++        ret = fd_msg_avp_new(ogs_diam_gx_charging_rule_install, 0, install);
++        ogs_assert(ret == 0);
++    }
++
++    ret = encode_pcc_rule_definition(*install, pcc_rule, 1);
++    ogs_assert(ret == OGS_OK);
++}
++
++/*
++ * Handover between E-UTRAN and WLAN keeps the UE IP (TS 23.402). The
++ * Open5GS SMF creates the session on the new access (CCR-I) before it
++ * terminates the old one, so the UE IP is already bound to the Gx session
++ * of the new access when the Gx session of the old access terminates.
++ * Move the Rx sessions (IMS signalling and media) of the old Gx session
++ * to the new one and install their PCC rules there with a Re-Auth-Request,
++ * instead of aborting them. The AF is not notified (Specific-Action is
++ * not supported by this PCRF).
++ *
++ * Rx sessions that cannot be moved stay in gx->rx_list and are aborted by
++ * the caller as before.
++ */
++static void move_rx_state_all(struct sess_state *gx)
++{
++    int ret, new, i, j, base, num_of_pcc_rule = 0;
++    char *to_sid = NULL, *name = NULL, *suffix = NULL;
++    struct session *session = NULL;
++    struct sess_state *to = NULL;
++    struct rx_sess_state *rx_sess_data = NULL, *next_rx_sess_data = NULL;
++    struct rx_sess_state *target = NULL;
++    ogs_pcc_rule_t *pcc_rule = NULL;
++    struct msg *req = NULL;
++    struct avp *avp = NULL;
++
++    ogs_assert(gx);
++
++    if (ogs_list_first(&gx->rx_list) == NULL || !gx->sid)
++        return;
++
++    to_sid = find_other_gx_sid(gx);
++    if (!to_sid)
++        return;
++
++    /*
++     * No message reference is taken on the session here: a reference
++     * released while the state is retrieved would let freeDiameter reclaim
++     * the session (no state stored) under us.
++     */
++    ret = fd_sess_fromsid((os0_t)to_sid, strlen(to_sid), &session, &new);
++    if (ret != 0) {
++        ogs_error("[%s] fd_sess_fromsid() failed [%s]", gx->imsi_bcd, to_sid);
++        goto done;
++    }
++    if (new) {
++        ogs_error("[%s] No Gx session to move the Rx sessions to [%s]",
++                gx->imsi_bcd, to_sid);
++        ret = fd_sess_reclaim(&session);
++        ogs_assert(ret == 0);
++        goto done;
++    }
++
++    ret = fd_sess_state_retrieve(pcrf_gx_reg, session, &to);
++    if (ret != 0 || !to) {
++        ogs_error("[%s] Gx session busy, Rx sessions are not moved [%s]",
++                gx->imsi_bcd, to_sid);
++        goto done;
++    }
++
++    /* Only to the same subscriber and APN on the other access */
++    if (!to->imsi_bcd || !gx->imsi_bcd ||
++        strcmp(to->imsi_bcd, gx->imsi_bcd) != 0 ||
++        !to->apn || !gx->apn || ogs_strcasecmp(to->apn, gx->apn) != 0) {
++        ogs_error("[%s:%s] UE IP is bound to another subscriber or APN "
++                "[%s:%s], Rx sessions are not moved",
++                gx->imsi_bcd, gx->apn,
++                to->imsi_bcd ? to->imsi_bcd : "", to->apn ? to->apn : "");
++        ret = fd_sess_state_store(pcrf_gx_reg, session, &to);
++        ogs_assert(ret == 0);
++        goto done;
++    }
++
++    ogs_list_for_each_safe(&gx->rx_list, next_rx_sess_data, rx_sess_data) {
++        /* One RAR must not carry more rules than the PCEF accepts */
++        if (num_of_pcc_rule + rx_sess_data->num_of_pcc_rule >
++                OGS_MAX_NUM_OF_PCC_RULE) {
++            ogs_error("[%s:%s] Too many PCC rules, Rx session [%s] is "
++                    "not moved", gx->imsi_bcd, gx->apn, rx_sess_data->sid);
++            continue;
++        }
++
++        target = find_rx_state(to, rx_sess_data->sid);
++        if (!target) {
++            /* The Rx session must point to the new Gx session first */
++            if (pcrf_rx_update_gx_sid(
++                        rx_sess_data->sid, (uint8_t *)to_sid) != OGS_OK)
++                continue;
++
++            /*
++             * Relink the Rx state to the new Gx session: its PCC rule
++             * names ("-r<index of the Rx state>") stay unique.
++             */
++            ogs_list_remove(&gx->rx_list, rx_sess_data);
++            rx_sess_data->gx = to;
++            ogs_list_add(&to->rx_list, rx_sess_data);
++
++            for (i = 0; i < rx_sess_data->num_of_pcc_rule; i++)
++                rar_add_rule(&req, &avp, to_sid, session,
++                        &rx_sess_data->pcc_rule[i]);
++            num_of_pcc_rule += rx_sess_data->num_of_pcc_rule;
++
++            ogs_info("[%s:%s] Handover: Rx session [%s] moves to the new "
++                    "access (%d PCC rules)", gx->imsi_bcd, gx->apn,
++                    rx_sess_data->sid, rx_sess_data->num_of_pcc_rule);
++            continue;
++        }
++
++        /*
++         * Already re-authorized on the new access (AAR after the handover):
++         * keep the rules of media that this AAR did not include.
++         */
++        for (i = 0; i < rx_sess_data->num_of_pcc_rule; i++) {
++            for (j = 0; j < target->num_of_pcc_rule; j++)
++                if (target->pcc_rule[j].qos.index ==
++                        rx_sess_data->pcc_rule[i].qos.index)
++                    break;
++            if (j < target->num_of_pcc_rule ||
++                target->num_of_pcc_rule >= OGS_MAX_NUM_OF_PCC_RULE)
++                continue;
++
++            pcc_rule = &target->pcc_rule[target->num_of_pcc_rule];
++            *pcc_rule = rx_sess_data->pcc_rule[i];
++            memset(&rx_sess_data->pcc_rule[i], 0, sizeof(ogs_pcc_rule_t));
++
++            /* Rename after the Rx state of the new access, see above */
++            name = pcc_rule->name;
++            ogs_assert(name);
++            suffix = strrchr(name, '-');
++            base = suffix ? (int)(suffix - name) : (int)strlen(name);
++            pcc_rule->name = ogs_msprintf("%.*s-r%d", base, name,
++                    (int)ogs_pool_index(&rx_sess_state_pool, target));
++            ogs_assert(pcc_rule->name);
++            ogs_free(name);
++
++            target->num_of_pcc_rule++;
++            rar_add_rule(&req, &avp, to_sid, session, pcc_rule);
++            num_of_pcc_rule++;
++        }
++
++        remove_rx_state(rx_sess_data);
++    }
++
++    if (!req) {
++        /* Nothing to install (IMS signalling only) */
++        ret = fd_sess_state_store(pcrf_gx_reg, session, &to);
++        ogs_assert(ret == 0);
++        goto done;
++    }
++
++    ret = fd_msg_avp_add(req, MSG_BRW_LAST_CHILD, avp);
++    ogs_assert(ret == 0);
++
++    gx_rar_send(&req, session, &to);
++
++done:
++    ogs_free(to_sid);
++}
++
+ static void state_cleanup(struct sess_state *sess_data, os0_t sid, void *opaque)
+ {
+     if (!sess_data) {
+@@ -226,10 +524,17 @@ static void state_cleanup(struct sess_state *sess_data, os0_t sid, void *opaque)
+     if (sess_data->apn)
+         ogs_free(sess_data->apn);
+ 
+-    if (sess_data->ipv4)
+-        pcrf_sess_set_ipv4(&sess_data->addr, NULL);
+-    if (sess_data->ipv6)
+-        pcrf_sess_set_ipv6(sess_data->addr6, NULL);
++    /*
++     * The UE IP may already be bound to another Gx session of the UE
++     * (handover between E-UTRAN and WLAN keeps the IP): unbind it only if
++     * it still belongs to this one.
++     */
++    if (sess_data->sid) {
++        if (sess_data->ipv4)
++            pcrf_sess_unset_ipv4(&sess_data->addr, (uint8_t *)sess_data->sid);
++        if (sess_data->ipv6)
++            pcrf_sess_unset_ipv6(sess_data->addr6, (uint8_t *)sess_data->sid);
++    }
+ 
+     if (sess_data->sid)
+         ogs_free(sess_data->sid);
+@@ -482,18 +787,24 @@ static int pcrf_gx_ccr_cb(struct msg **msg, struct avp *avp,
+         if (ret == 0 && hdr &&
+             hdr->avp_value->os.len == sizeof(sess_data->addr)) {
+             /*
+-             * This runs for every CC-Request, so retire the previous
+-             * binding before the address is overwritten. Otherwise the
+-             * old address keeps an entry that nothing ever removes.
++             * This runs for every CC-Request. Bind only a new or changed
++             * address, retiring the previous binding: re-binding an
++             * unchanged address (e.g. in a CCR-Update) would take it
++             * back from another Gx session that now owns it (handover
++             * between E-UTRAN and WLAN keeps the IP).
+              */
+-            if (sess_data->ipv4) {
+-                pcrf_sess_set_ipv4(&sess_data->addr, NULL);
+-                sess_data->ipv4 = 0;
++            if (!sess_data->ipv4 || memcmp(&sess_data->addr,
++                        hdr->avp_value->os.data, hdr->avp_value->os.len)) {
++                if (sess_data->ipv4) {
++                    pcrf_sess_unset_ipv4(&sess_data->addr,
++                            (uint8_t *)sess_data->sid);
++                    sess_data->ipv4 = 0;
++                }
++                memcpy(&sess_data->addr,
++                        hdr->avp_value->os.data, hdr->avp_value->os.len);
++                pcrf_sess_set_ipv4(&sess_data->addr, sess_data->sid);
++                sess_data->ipv4 = 1;
+             }
+-            memcpy(&sess_data->addr,
+-                    hdr->avp_value->os.data, hdr->avp_value->os.len);
+-            pcrf_sess_set_ipv4(&sess_data->addr, sess_data->sid);
+-            sess_data->ipv4 = 1;
+         } else if (ret != 0) {
+             ogs_warn("Failed to get Framed-IP-Address AVP header");
+         }
+@@ -517,9 +828,13 @@ static int pcrf_gx_ccr_cb(struct msg **msg, struct avp *avp,
+             }
+ 
+             paa = (ogs_paa_t *)hdr->avp_value->os.data;
+-            if (paa && paa->len == OGS_IPV6_DEFAULT_PREFIX_LEN) {
++            if (paa && paa->len == OGS_IPV6_DEFAULT_PREFIX_LEN &&
++                (!sess_data->ipv6 ||
++                 memcmp(sess_data->addr6, paa->addr6, paa->len >> 3))) {
++                /* Bind only a new or changed prefix, see above */
+                 if (sess_data->ipv6) {
+-                    pcrf_sess_set_ipv6(sess_data->addr6, NULL);
++                    pcrf_sess_unset_ipv6(sess_data->addr6,
++                            (uint8_t *)sess_data->sid);
+                     sess_data->ipv6 = 0;
+                 }
+                 memcpy(sess_data->addr6, paa->addr6, paa->len >> 3);
+@@ -1045,6 +1360,10 @@ static int pcrf_gx_ccr_cb(struct msg **msg, struct avp *avp,
+     } else if (cc_request_type ==
+             OGS_DIAM_GX_CC_REQUEST_TYPE_TERMINATION_REQUEST) {
+         struct rx_sess_state *rx_sess_data = NULL, *next_rx_sess_data = NULL;
++
++        /* Handover: the Rx sessions continue on the new access */
++        move_rx_state_all(sess_data);
++
+         ogs_list_for_each_safe(&sess_data->rx_list,
+                 next_rx_sess_data, rx_sess_data) {
+             rv = pcrf_rx_send_asr(
+@@ -1155,7 +1474,7 @@ int pcrf_gx_send_rar(
+     struct msg *req = NULL;
+     struct avp *avp, *avpch1;
+     union avp_value val;
+-    struct sess_state *sess_data = NULL, *svg;
++    struct sess_state *sess_data = NULL;
+     struct rx_sess_state *rx_sess_data = NULL;
+     struct session *session = NULL;
+     int new;
+@@ -1443,69 +1762,7 @@ int pcrf_gx_send_rar(
+         goto out;
+     }
+ 
+-    /* Set Origin-Host & Origin-Realm */
+-    ret = fd_msg_add_origin(req, 0);
+-    ogs_assert(ret == 0);
+-
+-    /* Set the Destination-Host AVP */
+-    ret = fd_msg_avp_new(ogs_diam_destination_host, 0, &avp);
+-    ogs_assert(ret == 0);
+-    val.os.data = sess_data->peer_host;
+-    val.os.len  = strlen((char *)sess_data->peer_host);
+-    ret = fd_msg_avp_setvalue(avp, &val);
+-    ogs_assert(ret == 0);
+-    ret = fd_msg_avp_add(req, MSG_BRW_LAST_CHILD, avp);
+-    ogs_assert(ret == 0);
+-
+-    /* Set the Destination-Realm AVP */
+-    ret = fd_msg_avp_new(ogs_diam_destination_realm, 0, &avp);
+-    ogs_assert(ret == 0);
+-    val.os.data = (unsigned char *)(fd_g_config->cnf_diamrlm);
+-    val.os.len  = strlen(fd_g_config->cnf_diamrlm);
+-    ret = fd_msg_avp_setvalue(avp, &val);
+-    ogs_assert(ret == 0);
+-    ret = fd_msg_avp_add(req, MSG_BRW_LAST_CHILD, avp);
+-    ogs_assert(ret == 0);
+-
+-    /* Set the Auth-Application-Id AVP */
+-    ret = fd_msg_avp_new(ogs_diam_auth_application_id, 0, &avp);
+-    ogs_assert(ret == 0);
+-    val.i32 = OGS_DIAM_GX_APPLICATION_ID;
+-    ret = fd_msg_avp_setvalue(avp, &val);
+-    ogs_assert(ret == 0);
+-    ret = fd_msg_avp_add(req, MSG_BRW_LAST_CHILD, avp);
+-    ogs_assert(ret == 0);
+-
+-    /* Set the Re-Auth-Request-Type */
+-    ret = fd_msg_avp_new(ogs_diam_re_auth_request_type, 0, &avp);
+-    ogs_assert(ret == 0);
+-    val.i32 = OGS_DIAM_RE_AUTH_REQUEST_TYPE_AUTHORIZE_ONLY;
+-    ret = fd_msg_avp_setvalue(avp, &val);
+-    ogs_assert(ret == 0);
+-    ret = fd_msg_avp_add(req, MSG_BRW_LAST_CHILD, avp);
+-    ogs_assert(ret == 0);
+-
+-    ret = clock_gettime(CLOCK_REALTIME, &sess_data->ts);
+-    ogs_assert(ret == 0);
+-
+-    /* Keep a pointer to the session data for debug purpose,
+-     * in real life we would not need it */
+-    svg = sess_data;
+-
+-    /* Store this value in the session */
+-    ret = fd_sess_state_store(pcrf_gx_reg, session, &sess_data);
+-    ogs_assert(ret == 0);
+-    ogs_assert(sess_data == NULL);
+-
+-    /* Send the request */
+-    ret = fd_msg_send(&req, pcrf_gx_raa_cb, svg);
+-    ogs_assert(ret == 0);
+-
+-    /* Increment the counter */
+-    OGS_DIAM_STATS_MTX(
+-        OGS_DIAM_STATS_INC(nb_sent);
+-        PCRF_DIAM_PRIV_STATS_INC(gx.tx_rar);
+-    )
++    gx_rar_send(&req, session, &sess_data);
+ 
+     /* Set no error */
+     rx_message->result_code = ER_DIAMETER_SUCCESS;
+diff --git a/src/pcrf/pcrf-rx-path.c b/src/pcrf/pcrf-rx-path.c
+index 726ce71..4309979 100644
+--- a/src/pcrf/pcrf-rx-path.c
++++ b/src/pcrf/pcrf-rx-path.c
+@@ -497,7 +497,12 @@ static int pcrf_rx_aar_cb(struct msg **msg, struct avp *avp,
+             goto out;
+         }
+ 
+-        /* Store Gx Session-Id in this session */
++        /* Store Gx Session-Id in this session (it changes on handover) */
++        if (sess_data->gx_sid &&
++            strcmp((char *)sess_data->gx_sid, (char *)gx_sid) != 0) {
++            ogs_free(sess_data->gx_sid);
++            sess_data->gx_sid = NULL;
++        }
+         if (!sess_data->gx_sid) {
+             sess_data->gx_sid = (os0_t)ogs_strdup((char *)gx_sid);
+             if (!sess_data->gx_sid) {
+@@ -616,6 +621,58 @@ out:
+     return 0;
+ }
+ 
++/*
++ * The Rx session moved to another Gx session (handover between E-UTRAN
++ * and WLAN); a later Session-Termination-Request removes the PCC rules
++ * there.
++ */
++int pcrf_rx_update_gx_sid(uint8_t *rx_sid, uint8_t *gx_sid)
++{
++    int ret, new;
++    struct session *session = NULL;
++    struct sess_state *sess_data = NULL;
++
++    ogs_assert(rx_sid);
++    ogs_assert(gx_sid);
++
++    /* No message reference: nothing is sent on this session */
++    ret = fd_sess_fromsid((os0_t)rx_sid,
++            strlen((char *)rx_sid), &session, &new);
++    if (ret != 0) {
++        ogs_error("fd_sess_fromsid() failed [Rx:%s]", rx_sid);
++        return OGS_ERROR;
++    }
++    if (new) {
++        ogs_error("Cannot find Rx Session [ID:%s]", rx_sid);
++        ret = fd_sess_reclaim(&session);
++        ogs_assert(ret == 0);
++        return OGS_ERROR;
++    }
++
++    ret = fd_sess_state_retrieve(pcrf_rx_reg, session, &sess_data);
++    if (ret != 0 || !sess_data) {
++        ogs_error("Rx Session busy [ID:%s]", rx_sid);
++        return OGS_ERROR;
++    }
++
++    /* An aborted Rx session is not moved */
++    if (sess_data->state == SESSION_ABORTED) {
++        ret = fd_sess_state_store(pcrf_rx_reg, session, &sess_data);
++        ogs_assert(ret == 0);
++        return OGS_ERROR;
++    }
++
++    if (sess_data->gx_sid)
++        ogs_free(sess_data->gx_sid);
++    sess_data->gx_sid = (os0_t)ogs_strdup((char *)gx_sid);
++    ogs_assert(sess_data->gx_sid);
++
++    ret = fd_sess_state_store(pcrf_rx_reg, session, &sess_data);
++    ogs_assert(ret == 0);
++
++    return OGS_OK;
++}
++
+ int pcrf_rx_send_asr(uint8_t *rx_sid, uint32_t abort_cause)
+ {
+     int ret;
+diff --git a/src/smf/context.c b/src/smf/context.c
+index 6070195..7ffd345 100644
+--- a/src/smf/context.c
++++ b/src/smf/context.c
+@@ -2076,6 +2076,90 @@ smf_sess_t *smf_sess_add_by_pdu_session(ogs_sbi_message_t *message)
+     return sess;
+ }
+ 
++/*
++ * Another session of the same UE holding the same UE IP: during a handover
++ * between E-UTRAN and WLAN both PDN connections share the address.
++ */
++static smf_sess_t *smf_sess_find_ue_ip_sibling(smf_sess_t *sess, int family)
++{
++    smf_ue_t *smf_ue = NULL;
++    smf_sess_t *other = NULL;
++
++    smf_ue = smf_ue_find_by_id(sess->smf_ue_id);
++    if (!smf_ue)
++        return NULL;
++
++    ogs_list_for_each(&smf_ue->sess_list, other) {
++        if (other == sess)
++            continue;
++        if (family == AF_INET && other->ipv4 &&
++            other->ipv4->addr[0] == sess->ipv4->addr[0])
++            return other;
++        if (family == AF_INET6 && other->ipv6 &&
++            memcmp(other->ipv6->addr, sess->ipv6->addr,
++                OGS_IPV6_DEFAULT_PREFIX_LEN >> 3) == 0)
++            return other;
++    }
++
++    return NULL;
++}
++
++/*
++ * Release the session's UE IP addresses.
++ *
++ * If another session of the UE still uses the same address (handover),
++ * that session keeps it: it gets the pool entry, if this session held it,
++ * and the ipv4/ipv6 hash entry. Whichever of the two sessions is removed
++ * first, the address stays allocated as long as one of them uses it.
++ *
++ * Otherwise the hash entry is cleared only if it still points to this
++ * session.
++ */
++static void smf_sess_clear_ue_ip(smf_sess_t *sess)
++{
++    smf_sess_t *other = NULL;
++    ogs_pfcp_ue_ip_t *tmp = NULL;
++
++    ogs_assert(sess);
++
++    if (sess->ipv4) {
++        other = smf_sess_find_ue_ip_sibling(sess, AF_INET);
++        if (other) {
++            if (!sess->ipv4->static_ip && other->ipv4->static_ip) {
++                tmp = other->ipv4;
++                other->ipv4 = sess->ipv4;
++                sess->ipv4 = tmp;
++            }
++            ogs_hash_set(self.ipv4_hash,
++                    other->ipv4->addr, OGS_IPV4_LEN, other);
++        } else if (ogs_hash_get(self.ipv4_hash,
++                    sess->ipv4->addr, OGS_IPV4_LEN) == sess) {
++            ogs_hash_set(self.ipv4_hash,
++                    sess->ipv4->addr, OGS_IPV4_LEN, NULL);
++        }
++        ogs_pfcp_ue_ip_free(sess->ipv4);
++        sess->ipv4 = NULL;
++    }
++    if (sess->ipv6) {
++        other = smf_sess_find_ue_ip_sibling(sess, AF_INET6);
++        if (other) {
++            if (!sess->ipv6->static_ip && other->ipv6->static_ip) {
++                tmp = other->ipv6;
++                other->ipv6 = sess->ipv6;
++                sess->ipv6 = tmp;
++            }
++            ogs_hash_set(self.ipv6_hash, other->ipv6->addr,
++                    OGS_IPV6_DEFAULT_PREFIX_LEN >> 3, other);
++        } else if (ogs_hash_get(self.ipv6_hash, sess->ipv6->addr,
++                    OGS_IPV6_DEFAULT_PREFIX_LEN >> 3) == sess) {
++            ogs_hash_set(self.ipv6_hash, sess->ipv6->addr,
++                    OGS_IPV6_DEFAULT_PREFIX_LEN >> 3, NULL);
++        }
++        ogs_pfcp_ue_ip_free(sess->ipv6);
++        sess->ipv6 = NULL;
++    }
++}
++
+ uint8_t smf_sess_set_ue_ip(smf_sess_t *sess)
+ {
+     ogs_pfcp_subnet_t *subnet6 = NULL;
+@@ -2122,16 +2206,7 @@ uint8_t smf_sess_set_ue_ip(smf_sess_t *sess)
+     sess->paa.session_type = sess->session.session_type;
+     ogs_assert(sess->session.session_type);
+ 
+-    if (sess->ipv4) {
+-        ogs_hash_set(smf_self()->ipv4_hash,
+-                sess->ipv4->addr, OGS_IPV4_LEN, NULL);
+-        ogs_pfcp_ue_ip_free(sess->ipv4);
+-    }
+-    if (sess->ipv6) {
+-        ogs_hash_set(smf_self()->ipv6_hash,
+-                sess->ipv6->addr, OGS_IPV6_DEFAULT_PREFIX_LEN >> 3, NULL);
+-        ogs_pfcp_ue_ip_free(sess->ipv6);
+-    }
++    smf_sess_clear_ue_ip(sess);
+ 
+     if (sess->session.session_type == OGS_PDU_SESSION_TYPE_IPV4) {
+         sess->ipv4 = ogs_pfcp_ue_ip_alloc(&cause_value, AF_INET,
+@@ -2170,9 +2245,8 @@ uint8_t smf_sess_set_ue_ip(smf_sess_t *sess)
+         if (!sess->ipv6) {
+             ogs_error("ogs_pfcp_ue_ip_alloc() failed[%d]", cause_value);
+             ogs_assert(cause_value != OGS_PFCP_CAUSE_REQUEST_ACCEPTED);
++            /* sess->ipv4 is not in the hash yet */
+             if (sess->ipv4) {
+-                ogs_hash_set(smf_self()->ipv4_hash,
+-                        sess->ipv4->addr, OGS_IPV4_LEN, NULL);
+                 ogs_pfcp_ue_ip_free(sess->ipv4);
+                 sess->ipv4 = NULL;
+             }
+@@ -2295,15 +2369,7 @@ void smf_sess_remove(smf_sess_t *sess)
+     ogs_hash_set(self.smf_n4_seid_hash, &sess->smf_n4_seid,
+             sizeof(sess->smf_n4_seid), NULL);
+ 
+-    if (sess->ipv4) {
+-        ogs_hash_set(self.ipv4_hash, sess->ipv4->addr, OGS_IPV4_LEN, NULL);
+-        ogs_pfcp_ue_ip_free(sess->ipv4);
+-    }
+-    if (sess->ipv6) {
+-        ogs_hash_set(self.ipv6_hash,
+-                sess->ipv6->addr, OGS_IPV6_DEFAULT_PREFIX_LEN >> 3, NULL);
+-        ogs_pfcp_ue_ip_free(sess->ipv6);
+-    }
++    smf_sess_clear_ue_ip(sess);
+ 
+     if (sess->paging.n1n2message_location) {
+         ogs_hash_set(self.n1n2message_hash,
+diff --git a/src/smf/gsm-sm.c b/src/smf/gsm-sm.c
+index 0f8b414..d4a344d 100644
+--- a/src/smf/gsm-sm.c
++++ b/src/smf/gsm-sm.c
+@@ -165,7 +165,9 @@ static void send_ccr_termination_req_gx_gy_s6b(
+         }
+     }
+ 
+-    if (sess->gtp_rat_type == OGS_GTP2_RAT_TYPE_WLAN) {
++    if (sess->gtp_rat_type == OGS_GTP2_RAT_TYPE_WLAN &&
++        ogs_diam_is_relay_or_app_advertised(OGS_DIAM_S6B_APPLICATION_ID)) {
++        /* LOCAL PATCH: STR only with an S6b peer */
+         sess->sm_data.s6b_str_in_flight = true;
+         smf_s6b_send_str(sess, gtp_xact,
+             OGS_DIAM_TERMINATION_CAUSE_DIAMETER_LOGOUT);
+@@ -374,6 +376,13 @@ void smf_gsm_state_initial(ogs_fsm_t *s, smf_event_t *e)
+                     OGS_FSM_TRAN(s, smf_gsm_state_wait_epc_auth_initial);
+                 break;
+             case OGS_GTP2_RAT_TYPE_WLAN:
++                if (!ogs_diam_is_relay_or_app_advertised(
++                            OGS_DIAM_S6B_APPLICATION_ID)) {
++                    /* LOCAL PATCH: no AAA (S6b) peer - straight to Gx */
++                    if (send_ccr_init_req_gx_gy(sess, gtp_xact) == true)
++                        OGS_FSM_TRAN(s, smf_gsm_state_wait_epc_auth_initial);
++                    break;
++                }
+                 smf_s6b_send_aar(sess, gtp_xact);
+                 sess->sm_data.s6b_aar_in_flight = true;
+                 OGS_FSM_TRAN(s, smf_gsm_state_wait_epc_auth_initial);
+@@ -1001,9 +1010,12 @@ void smf_gsm_state_wait_pfcp_establishment(ogs_fsm_t *s, smf_event_t *e)
+                      * PGW-C shall indicate PGW-U to stop counting and stop
+                      * forwarding downlink packets for the affected bearer(s).
+                      */
+-                    ogs_assert(OGS_OK ==
+-                        smf_epc_pfcp_send_deactivation(sess,
+-                            OGS_GTP2_CAUSE_RAT_CHANGED_FROM_3GPP_TO_NON_3GPP));
++                    /* The response has been sent; do not abort the SMF */
++                    if (smf_epc_pfcp_send_deactivation(sess,
++                            OGS_GTP2_CAUSE_RAT_CHANGED_FROM_3GPP_TO_NON_3GPP)
++                            != OGS_OK)
++                        ogs_error("smf_epc_pfcp_send_deactivation() failed "
++                                "[cause:RAT_CHANGED_FROM_3GPP_TO_NON_3GPP]");
+                 }
+                 smf_bearer_binding(sess);
+             } else {
+diff --git a/src/smf/n4-handler.c b/src/smf/n4-handler.c
+index 976c07f..41ae461 100644
+--- a/src/smf/n4-handler.c
++++ b/src/smf/n4-handler.c
+@@ -1619,8 +1619,12 @@ void smf_epc_n4_handle_session_modification_response(
+                 }
+ 
+                 if (indication && indication->handover_indication) {
+-                    ogs_assert(OGS_OK == smf_epc_pfcp_send_deactivation(sess,
+-                        OGS_GTP2_CAUSE_ACCESS_CHANGED_FROM_NON_3GPP_TO_3GPP));
++                    /* The response has been sent; do not abort the SMF */
++                    if (smf_epc_pfcp_send_deactivation(sess,
++                            OGS_GTP2_CAUSE_ACCESS_CHANGED_FROM_NON_3GPP_TO_3GPP)
++                            != OGS_OK)
++                        ogs_error("smf_epc_pfcp_send_deactivation() failed "
++                                "[cause:ACCESS_CHANGED_FROM_NON_3GPP_TO_3GPP]");
+                 }
+             }
+         } else {
+diff --git a/src/smf/pfcp-path.c b/src/smf/pfcp-path.c
+index 70ca8ba..bc3eb1b 100644
+--- a/src/smf/pfcp-path.c
++++ b/src/smf/pfcp-path.c
+@@ -1066,9 +1066,15 @@ int smf_epc_pfcp_send_deactivation(smf_sess_t *sess, uint8_t gtp_cause)
+         /* Handover from Non-3GPP to 3GPP */
+         wlan_sess = smf_sess_find_by_apn(
+                 smf_ue, sess->session.name, OGS_GTP2_RAT_TYPE_WLAN);
+-        if (!wlan_sess) {
+-            ogs_error("smf_sess_find_by_apn() failed");
+-            return OGS_ERROR;
++        if (!wlan_sess ||
++            !OGS_FSM_CHECK(&wlan_sess->sm, smf_gsm_state_operational)) {
++            /*
++             * The WLAN PDN connection is already gone or being released,
++             * e.g. the UE deleted its IKE SA before the handover to E-UTRAN.
++             */
++            ogs_debug("[%s:%s] No WLAN Session to deactivate",
++                    smf_ue->imsi_bcd, sess->session.name);
++            break;
+         }
+         if (ogs_list_first(&wlan_sess->bearer_list) == NULL) {
+             ogs_error("No Bearer List in WLAN Session");
+@@ -1092,6 +1098,12 @@ int smf_epc_pfcp_send_deactivation(smf_sess_t *sess, uint8_t gtp_cause)
+         /* Handover from 3GPP to Non-3GPP */
+         eutran_sess = smf_sess_find_by_apn(
+                 smf_ue, sess->session.name, OGS_GTP2_RAT_TYPE_EUTRAN);
++        if (eutran_sess &&
++            !OGS_FSM_CHECK(&eutran_sess->sm, smf_gsm_state_operational)) {
++            ogs_debug("[%s:%s] E-UTRAN Session is being released",
++                    smf_ue->imsi_bcd, sess->session.name);
++            eutran_sess = NULL;
++        }
+         if (eutran_sess) {
+             if (ogs_list_first(&eutran_sess->bearer_list) == NULL) {
+                 ogs_error("No Bearer List in E-URAN Session");
+diff --git a/src/smf/s5c-handler.c b/src/smf/s5c-handler.c
+index e9935ae..919c3f4 100644
+--- a/src/smf/s5c-handler.c
++++ b/src/smf/s5c-handler.c
+@@ -121,6 +121,8 @@ uint8_t smf_s5c_handle_create_session_request(
+ 
+     ogs_gtp2_f_teid_t *sgw_s5c_teid, *sgw_s5u_teid;
+     ogs_paa_t paa;
++    smf_sess_t *handover_from = NULL;
++    ogs_gtp2_indication_t *indication = NULL;
+     uint8_t paa_session_type = 0;
+     uint16_t paa_len = 0;
+     smf_bearer_t *bearer = NULL;
+@@ -221,8 +223,8 @@ uint8_t smf_s5c_handle_create_session_request(
+         break;
+     case OGS_GTP2_RAT_TYPE_WLAN:
+         if (!ogs_diam_is_relay_or_app_advertised(OGS_DIAM_S6B_APPLICATION_ID)) {
+-            ogs_error("No S6b Diameter Peer");
+-            cause_value = OGS_GTP2_CAUSE_REMOTE_PEER_NOT_RESPONDING;
++            /* LOCAL PATCH: S2b without AAA - S6b is skipped */
++            ogs_debug("No S6b Diameter Peer, skipping S6b");
+         }
+         if (req->bearer_contexts_to_be_created[0].
+                 s2b_u_epdg_f_teid_5.presence == 0) {
+@@ -336,6 +338,63 @@ uint8_t smf_s5c_handle_create_session_request(
+     rv = ogs_paa_to_ip(&paa, &sess->session.ue_ip);
+     ogs_assert(rv == OGS_OK);
+ 
++    /*
++     * IP address preservation (TS 23.402): a PDN connection handed over
++     * between E-UTRAN and WLAN (Handover Indication set) keeps the UE IP
++     * of the same APN on the other access.
++     */
++    if (req->indication_flags.presence &&
++        req->indication_flags.data && req->indication_flags.len)
++        indication = req->indication_flags.data;
++
++    if (indication && indication->handover_indication &&
++        (sess->gtp_rat_type == OGS_GTP2_RAT_TYPE_EUTRAN ||
++         sess->gtp_rat_type == OGS_GTP2_RAT_TYPE_WLAN)) {
++        handover_from = smf_sess_find_by_apn(smf_ue, sess->session.name,
++                sess->gtp_rat_type == OGS_GTP2_RAT_TYPE_EUTRAN ?
++                    OGS_GTP2_RAT_TYPE_WLAN : OGS_GTP2_RAT_TYPE_EUTRAN);
++        if (handover_from &&
++            !OGS_FSM_CHECK(&handover_from->sm, smf_gsm_state_operational))
++            handover_from = NULL;
++    }
++
++    if (handover_from) {
++        /* Keep the PDN type of the other access */
++        if (sess->session.session_type == OGS_PDU_SESSION_TYPE_IPV4V6) {
++            if (handover_from->ipv4 && !handover_from->ipv6)
++                sess->session.session_type = OGS_PDU_SESSION_TYPE_IPV4;
++            else if (!handover_from->ipv4 && handover_from->ipv6)
++                sess->session.session_type = OGS_PDU_SESSION_TYPE_IPV6;
++        }
++
++        if ((sess->session.session_type == OGS_PDU_SESSION_TYPE_IPV4 &&
++                !handover_from->ipv4) ||
++            (sess->session.session_type == OGS_PDU_SESSION_TYPE_IPV6 &&
++                !handover_from->ipv6)) {
++            ogs_warn("[%s:%s] Handover: PDN type [%d] does not match "
++                    "the other access, UE IP is not preserved",
++                    smf_ue->imsi_bcd, sess->session.name,
++                    sess->session.session_type);
++            handover_from = NULL;
++        }
++    }
++
++    if (handover_from) {
++        if (handover_from->ipv4 &&
++            sess->session.session_type != OGS_PDU_SESSION_TYPE_IPV6) {
++            if (sess->session.ue_ip.addr &&
++                sess->session.ue_ip.addr != handover_from->ipv4->addr[0])
++                ogs_warn("[%s:%s] Handover: requested IPv4 differs from "
++                        "the other access", smf_ue->imsi_bcd,
++                        sess->session.name);
++            sess->session.ue_ip.addr = handover_from->ipv4->addr[0];
++        }
++        if (handover_from->ipv6 &&
++            sess->session.session_type != OGS_PDU_SESSION_TYPE_IPV4)
++            memcpy(sess->session.ue_ip.addr6,
++                    handover_from->ipv6->addr, OGS_IPV6_LEN);
++    }
++
+     /* Set UE IP Address */
+     rv = smf_sess_set_ue_ip(sess);
+     if (rv != OGS_PFCP_CAUSE_REQUEST_ACCEPTED) {
+@@ -358,6 +417,10 @@ uint8_t smf_s5c_handle_create_session_request(
+         return cause_value;
+     }
+ 
++    if (handover_from)
++        ogs_info("[%s:%s] Handover: UE IP of the other access is preserved",
++                smf_ue->imsi_bcd, sess->session.name);
++
+     ogs_info("UE IMSI[%s] APN[%s] IPv4[%s] IPv6[%s]",
+         smf_ue->imsi_bcd,
+         sess->session.name,
+@@ -600,12 +663,7 @@ uint8_t smf_s5c_handle_delete_session_request(
+         return OGS_GTP2_CAUSE_REMOTE_PEER_NOT_RESPONDING;
+     }
+ 
+-    if (sess->gtp_rat_type == OGS_GTP2_RAT_TYPE_WLAN) {
+-        if (!ogs_diam_is_relay_or_app_advertised(OGS_DIAM_S6B_APPLICATION_ID)) {
+-            ogs_error("No S6b Diameter Peer");
+-            return OGS_GTP2_CAUSE_REMOTE_PEER_NOT_RESPONDING;
+-        }
+-    }
++    /* LOCAL PATCH: Delete Session over S2b also works without S6b (no AAA) */
+ 
+     /* PCO
+      * 3GPP TS 29.274 version 10.5.0, Table 7.2.9.1-1
+diff --git a/src/upf/context.c b/src/upf/context.c
+index 97518cf..e0cffc7 100644
+--- a/src/upf/context.c
++++ b/src/upf/context.c
+@@ -101,20 +101,58 @@ upf_context_t *upf_self(void)
+     return &self;
+ }
+ 
++/*
++ * Another session with the same UE IP (handover between E-UTRAN and WLAN:
++ * both PFCP sessions exist for a moment).
++ */
++static upf_sess_t *upf_sess_find_ue_ip_sibling(upf_sess_t *sess, int family)
++{
++    upf_sess_t *other = NULL;
++
++    ogs_list_for_each(&self.sess_list, other) {
++        if (other == sess)
++            continue;
++        if (family == AF_INET && other->ipv4 &&
++            other->ipv4->addr[0] == sess->ipv4->addr[0])
++            return other;
++        if (family == AF_INET6 && other->ipv6 &&
++            memcmp(other->ipv6->addr, sess->ipv6->addr,
++                OGS_IPV6_DEFAULT_PREFIX_LEN >> 3) == 0)
++            return other;
++    }
++
++    return NULL;
++}
++
++/*
++ * If this session owns the downlink hash entry and another session uses
++ * the same UE IP, the entry moves to that session; otherwise it is cleared.
++ * An entry owned by another session is expected after a handover and
++ * left alone.
++ */
+ static void upf_sess_clear_ue_ip(upf_sess_t *sess)
+ {
++    upf_sess_t *other = NULL;
++
+     ogs_assert(sess);
+ 
+     if (sess->ipv4) {
+-        ogs_hash_unset_if_owner(self.ipv4_hash,
+-                sess->ipv4->addr, OGS_IPV4_LEN, sess);
++        if (ogs_hash_get(self.ipv4_hash,
++                    sess->ipv4->addr, OGS_IPV4_LEN) == sess) {
++            other = upf_sess_find_ue_ip_sibling(sess, AF_INET);
++            ogs_hash_set(self.ipv4_hash,
++                    sess->ipv4->addr, OGS_IPV4_LEN, other);
++        }
+         ogs_pfcp_ue_ip_free(sess->ipv4);
+         sess->ipv4 = NULL;
+     }
+     if (sess->ipv6) {
+-        ogs_hash_unset_if_owner(self.ipv6_hash,
+-                sess->ipv6->addr,
+-                OGS_IPV6_DEFAULT_PREFIX_LEN >> 3, sess);
++        if (ogs_hash_get(self.ipv6_hash, sess->ipv6->addr,
++                    OGS_IPV6_DEFAULT_PREFIX_LEN >> 3) == sess) {
++            other = upf_sess_find_ue_ip_sibling(sess, AF_INET6);
++            ogs_hash_set(self.ipv6_hash, sess->ipv6->addr,
++                    OGS_IPV6_DEFAULT_PREFIX_LEN >> 3, other);
++        }
+         ogs_pfcp_ue_ip_free(sess->ipv6);
+         sess->ipv6 = NULL;
+     }

@@ -1,0 +1,48 @@
+# Copy to easyims.toml. Every line is optional; these are the defaults.
+
+# data_dir = "easyims-data"        # SIM keys, certificate, undelivered SMS
+# mcc = "001"
+# mnc = "01"
+# listen = ["0.0.0.0"]             # addresses to listen on; [] leaves phones to strongSwan
+# ports = [500, 4500]              # change only behind a router that forwards 500 and 4500
+# prefix = "fd00:ea51:1e55::"      # addresses inside the tunnels, a /48
+# log_sip = false                  # log SIP: includes phone numbers and messages
+
+# Uncomment to work with Open5GS: see docs/open5gs.md
+# [open5gs]
+# local = "127.0.0.30"             # our address towards Open5GS
+# pcscf = "fd00:ea51:1e55::1"      # our address for phones
+# smf = "127.0.0.4"
+# hss = "127.0.0.8"
+# pcrf = "127.0.0.9"
+# host = "easyims.localdomain"
+# realm = "localdomain"
+# apn = "ims"
+# tun = "easyims0"
+
+# Uncomment to check SIMs for strongSwan or Wi-Fi: see docs/strongswan.md
+# [radius]
+# listen = "127.0.0.1"
+# ports = [1812, 1813]
+# tun = "easyims0"
+# netns = "epdg"                   # with Open5GS: strongSwan's network namespace
+# [[radius.clients]]
+# address = "127.0.0.1"
+# secret = "change this to something long"
+# disconnect_port = 3799
+
+# Several easyims servers as equals: they share SIMs, registrations, calls and texts.
+# The secret makes this file private: chmod 600. See docs/cluster.md.
+# [cluster]
+# name = "east"
+# index = 1                     # 1-31, different on each server
+# listen = "192.0.2.10:7100"    # TCP and UDP, for the other servers
+# secret = "at least 16 characters, the same on every server"
+# peers = [{ name = "west", address = "192.0.2.20:7100" }]
+
+# Copies of what phones send and get, for Wireshark: SIP (without its inner IPsec), RTP, DNS.
+# They hold calls and texts. See docs/wireshark.md.
+# [capture]
+# dir = "captures"              # a pcap per phone
+# udp = "127.0.0.1:5555"        # live, to Wireshark's udpdump (payload type ipv6)
+# imsi = ["001010000000001"]    # only these SIMs

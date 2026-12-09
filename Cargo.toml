@@ -1,0 +1,60 @@
+[workspace]
+members = [".", "amr"]
+
+[package]
+name = "easyims"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "A single-binary Wi-Fi Calling (VoWiFi) lab server: ePDG + IMS + SMS"
+
+[dependencies]
+amr = { path = "amr" }
+aes = "0.9.4"
+aes-gcm = "0.11.1"
+base64 = "0.23.1"
+des = "0.9.0"
+getrandom = { version = "0.4.4", features = ["sys_rng"] }
+hmac = "0.13.0"
+libc = "0.2.191"
+md-5 = "0.11.0"
+num-bigint = "0.5.1"
+p256 = { version = "0.14.0", features = ["ecdh"] }
+p384 = { version = "0.14.0", features = ["ecdh"] }
+rsa = { version = "0.10.0", features = ["pkcs1v15"] }
+# the SMS centre and the log; SQLite is built in, so nothing to install
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+sha1 = "0.11.0"
+sha2 = "0.11.3"
+smoltcp = { version = "0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv6", "socket-tcp", "alloc"] }
+subtle = "2.6.1"
+toml = "1.2.3"
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
+
+# The phone's sound and its settings folder. The server never needs them.
+directories = { version = "6.0.0", optional = true }
+
+[features]
+phone = ["dep:directories"]
+
+[[bin]]
+name = "easyims"
+path = "src/main.rs"
+
+[[bin]]
+name = "easyims-phone"
+path = "src/bin/phone/main.rs"
+required-features = ["phone"]
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = true
+strip = true
+
+[dev-dependencies]
+cbc = "0.2.1"

@@ -1,0 +1,24 @@
+#!/bin/sh
+# /usr/local/sbin/easyims-updown - strongSwan gives each phone one address, but phones use the
+# whole /64 around it (TS 24.302). Widen the IPsec policies and the route to match.
+case "$PLUTO_VERB" in up-client-v6 | down-client-v6) ;; *) exit 0 ;; esac
+
+net="${PLUTO_PEER_CLIENT%%::*}::/64"       # easyims always assigns PREFIX::1
+
+policy() { # action direction source destination tunnel-source tunnel-destination
+    ip -6 xfrm policy "$1" src "$3" dst "$4" dir "$2" priority 1000 \
+        tmpl src "$5" dst "$6" proto esp reqid "$PLUTO_REQID" mode tunnel
+}
+
+if [ "$PLUTO_VERB" = up-client-v6 ]; then
+    policy update in "$net" ::/0 "$PLUTO_PEER" "$PLUTO_ME"
+    policy update fwd "$net" ::/0 "$PLUTO_PEER" "$PLUTO_ME"
+    policy update out ::/0 "$net" "$PLUTO_ME" "$PLUTO_PEER"
+    ip -6 route replace "$net" dev "$PLUTO_INTERFACE" table 220 proto static
+else
+    ip -6 xfrm policy delete src "$net" dst ::/0 dir in
+    ip -6 xfrm policy delete src "$net" dst ::/0 dir fwd
+    ip -6 xfrm policy delete src ::/0 dst "$net" dir out
+    ip -6 route del "$net" table 220
+fi 2>/dev/null
+exit 0

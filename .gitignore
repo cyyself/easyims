@@ -1,0 +1,7 @@
+/target
+# holds Ki/OPc and private keys
+/easyims-data
+/easyims.toml
+*.pcap
+# eSIM profiles hold Ki/OPc
+*.der

@@ -1,0 +1,1336 @@
+//! The phone: tunnel, IMS registration, calls and texts, as one state machine.
+//!
+//! Datagrams and time go in (`receive`, `poll`), datagrams and events come out (`take_output`,
+//! `events`). Commands (`dial`, `answer`, `hang_up`, `send_text`) and sound (`send_audio`,
+//! `take_audio`) come from the program around it.
+
+use super::ike::{self, Tunnel};
+use super::net::{Net, Offer, Origin};
+use super::rtp::{Stream, FRAME};
+use super::sdp::{Codec, Ours, Remote};
+use super::sim::{Answer, Sim};
+use super::sms;
+use crate::ims::sip::{self, Msg};
+use base64::prelude::{Engine as _, BASE64_STANDARD as B64};
+use std::collections::{HashMap, VecDeque};
+use std::net::Ipv6Addr;
+
+type Time = u64;
+
+const T1: Time = 500;
+const T2: Time = 4_000;
+const TIMEOUT: Time = 32_000;
+/// How long we ring before giving up, as the network would.
+const RING: Time = 180_000;
+/// How long a sent text may wait for its RP-ACK.
+const TEXT_TIMEOUT: Time = 60_000;
+const EXPIRES: u64 = 3600;
+
+/// Numbers that are refused before anything is sent: easyims is not for emergencies.
+const EMERGENCY: [&str; 14] = ["112", "911", "999", "000", "110", "119", "118", "120", "122", "100", "101", "102", "15", "17"];
+
+pub fn is_emergency(number: &str) -> bool {
+    let n: String = number.chars().filter(|c| c.is_ascii_digit()).collect();
+    EMERGENCY.contains(&&n[..]) || number.to_ascii_lowercase().contains("sos") || n == "18" || n == "08"
+}
+
+/// What the phone needs to know.
+#[derive(Clone)]
+pub struct Config {
+    pub imsi: String,
+    pub ki: [u8; 16],
+    pub opc: [u8; 16],
+    /// 2 or 3: how many IMSI digits after the MCC are the MNC.
+    pub mnc_len: usize,
+    pub sqn: [u64; 32],
+    /// The SMS centre's international number, without the +.
+    pub smsc: String,
+}
+
+pub type CallId = u32;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// Something to show: what the phone is doing.
+    Status(String),
+    Registered { number: String },
+    Unregistered { why: String },
+    /// The SIM's SQN moved: save it before anything else.
+    Sqn([u64; 32]),
+    Incoming { call: CallId, from: String },
+    Ringing { call: CallId },
+    Answered { call: CallId, codec: String },
+    Ended { call: CallId, why: String },
+    Text { from: String, text: String, time: Option<u64> },
+    /// A text was taken by the centre (or not).
+    TextSent { id: u32, ok: bool, why: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CallState {
+    /// We called; nothing back yet, or it's ringing.
+    Calling,
+    /// It's ringing here.
+    Incoming,
+    Talking,
+}
+
+/// One side's view of a dialog (RFC 3261 section 12).
+#[derive(Clone, Default)]
+struct Dialog {
+    call_id: String,
+    local_tag: String,
+    remote_tag: String,
+    /// From and To as we write them.
+    local: String,
+    remote: String,
+    cseq: u32,
+    target: String,
+    routes: Vec<String>,
+}
+
+struct Call {
+    id: CallId,
+    state: CallState,
+    outgoing: bool,
+    d: Dialog,
+    /// The INVITE: ours (to CANCEL it), or theirs (to answer it).
+    invite: Msg,
+    invite_origin: Option<Origin>,
+    rtp_port: u16,
+    session: u64,
+    version: u64,
+    codec: Option<Codec>,
+    target: Option<(Ipv6Addr, u16)>,
+    stream: Option<Stream>,
+    /// An answer of ours has gone out in a reliable provisional response.
+    answered_early: bool,
+    preconditions: bool,
+    remote_ready: bool,
+    rseq: u32,
+    /// Our 2xx to their INVITE, resent until ACK.
+    ok: Option<(Vec<u8>, Origin, Time, Time)>,
+    since: Time,
+    cancelled: bool,
+    /// RSeq values we've PRACKed.
+    pracked: Vec<u32>,
+    ringing_sent: bool,
+}
+
+/// A request of ours: resent over UDP until answered.
+struct ClientTx {
+    branch: String,
+    method: String,
+    data: Vec<u8>,
+    next: Time,
+    interval: Time,
+    deadline: Time,
+    /// A provisional answer stops resending (for INVITE).
+    proceeding: bool,
+    purpose: Purpose,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Purpose {
+    Register,
+    Invite(CallId),
+    Cancel,
+    InDialog,
+    Text(u32),
+    RpAck,
+}
+
+enum Reg {
+    None,
+    Done { until: Time, refresh: Time },
+    /// After a failure, try again at this time.
+    Wait(Time),
+}
+
+/// A REGISTER in progress: what we offer, and what we'll say next.
+struct Flow {
+    offer: Offer,
+    auth: String,
+    /// Security-Server of the SAs it would use, repeated as Security-Verify.
+    verify: Option<String>,
+    expires: u64,
+    tries: u32,
+}
+
+/// A text being sent: its parts' RP references, and those still unconfirmed.
+struct Sending {
+    id: u32,
+    waiting: Vec<u8>,
+    deadline: Time,
+}
+
+pub struct Phone {
+    cfg: Config,
+    sim: Sim,
+    tunnel: Tunnel,
+    net: Option<Net>,
+    domain: String,
+    impu: String,
+    number: String,
+    service_route: Vec<String>,
+    reg: Reg,
+    flow: Option<Flow>,
+    /// Security-Server of the SAs in use.
+    verify: Option<String>,
+    reg_call_id: String,
+    reg_cseq: u32,
+    reg_tag: String,
+    call: Option<Call>,
+    next_call: CallId,
+    txs: Vec<ClientTx>,
+    /// Answers we gave, by branch and method, for retransmitted requests.
+    answered: VecDeque<(String, String, Vec<u8>, Origin)>,
+    sending: Vec<Sending>,
+    next_text: u32,
+    rp_ref: u8,
+    tp_mr: u8,
+    concat_ref: u8,
+    /// Parts of long texts: (from, reference) -> parts.
+    parts: HashMap<(String, u16), (Time, u8, HashMap<u8, String>)>,
+    pub events: VecDeque<Event>,
+    now: Time,
+}
+
+fn uri_in(v: &str) -> String {
+    sip::uri_of(v).to_string()
+}
+
+impl Phone {
+    pub fn new(cfg: Config, now: Time) -> Phone {
+        let mut sim = Sim::new(&cfg.imsi, &cfg.ki, &cfg.opc).expect("a valid SIM");
+        sim.sqn = cfg.sqn;
+        let (mcc, mnc) = sim.plmn(cfg.mnc_len);
+        let mnc3 = format!("{mnc:0>3}");
+        let nai = format!("0{}@nai.epc.mnc{mnc3}.mcc{mcc}.3gppnetwork.org", cfg.imsi);
+        let domain = format!("ims.mnc{mnc3}.mcc{mcc}.3gppnetwork.org");
+        Phone {
+            impu: format!("sip:{}@{domain}", cfg.imsi),
+            tunnel: Tunnel::new(nai, now), cfg, sim, net: None, domain, number: String::new(), service_route: vec![],
+            reg: Reg::None, flow: None, verify: None, reg_call_id: sip_token(), reg_cseq: 0, reg_tag: sip_token(), call: None, next_call: 1, txs: vec![],
+            answered: VecDeque::new(), sending: vec![], next_text: 1, rp_ref: crate::base::crypto::random::<1>()[0], tp_mr: 0,
+            concat_ref: crate::base::crypto::random::<1>()[0], parts: HashMap::new(), events: VecDeque::new(), now,
+        }
+    }
+
+    pub fn registered(&self) -> bool {
+        matches!(self.reg, Reg::Done { .. })
+    }
+
+    pub fn number(&self) -> &str {
+        &self.number
+    }
+
+    pub fn call_state(&self) -> Option<(CallId, CallState)> {
+        self.call.as_ref().map(|c| (c.id, c.state))
+    }
+
+    /// A datagram for the ePDG: its port (500 or 4500) and the data.
+    pub fn take_output(&mut self) -> Option<(u16, Vec<u8>)> {
+        self.flush();
+        self.tunnel.out.pop_front()
+    }
+
+    /// Puts what the inner network wants to send into the tunnel.
+    fn flush(&mut self) {
+        if let Some(n) = &mut self.net {
+            n.poll(self.now);
+            for p in n.out.drain(..) {
+                self.tunnel.send_packet(self.now, &p);
+            }
+        }
+    }
+
+    /// Goes offline: deregisters if it can, and closes the tunnel.
+    pub fn shut_down(&mut self) {
+        if self.registered() {
+            self.register(0);
+            self.flush();
+        }
+        self.hang_up();
+        self.tunnel.close();
+        self.net = None;
+        (self.reg, self.flow, self.verify) = (Reg::None, None, None);
+    }
+
+    pub fn reconnect(&mut self, now: Time) {
+        self.now = now;
+        self.tunnel.reconnect(now);
+    }
+
+    // ---------------------------------------------------------------- input
+
+    pub fn receive(&mut self, now: Time, port: u16, d: &[u8]) {
+        self.now = now;
+        self.tunnel.receive(now, port, d, &mut self.sim);
+        self.tunnel_events();
+    }
+
+    pub fn poll(&mut self, now: Time) {
+        self.now = now;
+        self.tunnel.poll(now);
+        self.tunnel_events();
+        if let Some(n) = &mut self.net {
+            n.poll(now);
+        }
+        self.inner();
+        self.timers();
+        self.flush();
+    }
+
+    fn tunnel_events(&mut self) {
+        while let Some(e) = self.tunnel.events.pop_front() {
+            match e {
+                ike::Event::Sqn => self.events.push_back(Event::Sqn(self.sim.sqn)),
+                ike::Event::Up { address, pcscf, .. } => {
+                    self.events.push_back(Event::Status(format!("connected, address {address}")));
+                    self.net = Some(Net::new(address, pcscf[0], self.now));
+                    (self.reg, self.flow, self.verify) = (Reg::None, None, None);
+                    self.register(EXPIRES);
+                }
+                ike::Event::Down { why } => {
+                    self.events.push_back(Event::Status(format!("disconnected: {why}")));
+                    self.lost(&why);
+                }
+                ike::Event::Packet(p) => {
+                    if let Some(n) = &mut self.net {
+                        n.receive(self.now, p);
+                    }
+                }
+            }
+        }
+        self.inner();
+    }
+
+    /// The tunnel is gone: so are the registration, the call and the transactions.
+    fn lost(&mut self, why: &str) {
+        if self.registered() || self.flow.is_some() {
+            self.events.push_back(Event::Unregistered { why: why.into() });
+        }
+        if let Some(c) = self.call.take() {
+            self.events.push_back(Event::Ended { call: c.id, why: "the connection was lost".into() });
+        }
+        for s in self.sending.drain(..) {
+            self.events.push_back(Event::TextSent { id: s.id, ok: false, why: "the connection was lost".into() });
+        }
+        self.net = None;
+        self.txs.clear();
+        self.reg = Reg::None;
+        (self.flow, self.verify) = (None, None);
+    }
+
+    fn inner(&mut self) {
+        loop {
+            let Some(n) = &mut self.net else { return };
+            if let Some((o, d)) = n.sip.pop_front() {
+                if let Some(m) = Msg::parse(&d) {
+                    self.sip(m, o);
+                }
+                continue;
+            }
+            if let Some((port, _, _, d)) = n.udp.pop_front() {
+                if let Some(c) = &mut self.call {
+                    if port == c.rtp_port {
+                        if let (Some(codec), None) = (&c.codec, &c.stream) {
+                            c.stream = Some(Stream::new(codec.clone()));
+                        }
+                        if let Some(s) = &mut c.stream {
+                            s.receive(&d);
+                        }
+                    }
+                }
+                continue;
+            }
+            return;
+        }
+    }
+
+    // ---------------------------------------------------------------- sending SIP
+
+    fn via(&self, tcp: bool) -> (String, String) {
+        let branch = format!("z9hG4bK{}", sip_token());
+        let n = self.net.as_ref().unwrap();
+        let port = n.sec().map_or(5060, |s| s.us);
+        (format!("SIP/2.0/{} [{}]:{port};branch={branch};rport", if tcp { "TCP" } else { "UDP" }, n.me), branch)
+    }
+
+    fn contact(&self) -> String {
+        let n = self.net.as_ref().unwrap();
+        format!("<sip:{}@[{}]:{}>", self.cfg.imsi, n.me, n.sec().map_or(5060, |s| s.us))
+    }
+
+    fn outbound_route(&self) -> Vec<String> {
+        let n = self.net.as_ref().unwrap();
+        let mut r = vec![format!("<sip:[{}]:{};lr>", n.pcscf, n.sec().map_or(5060, |s| s.ps))];
+        r.extend(self.service_route.iter().cloned());
+        r
+    }
+
+    /// Sends a request and keeps it until it's answered.
+    fn send(&mut self, mut m: Msg, purpose: Purpose) -> String {
+        let Some(_) = &self.net else { return String::new() };
+        // RFC 3261 18.1.1: TCP when it's within 200 bytes of the MTU
+        let big = m.build().len() + 120 > 1300;
+        let (via, branch) = self.via(big);
+        m.headers.insert(0, ("Via".into(), via));
+        let data = m.build();
+        let method = m.method().to_string();
+        let invite = method == "INVITE";
+        self.net.as_mut().unwrap().send_request(self.now, &data, big);
+        let interval = if big { Time::MAX / 4 } else { T1 };
+        self.txs.push(ClientTx {
+            branch: branch.clone(), method, data, next: self.now.saturating_add(interval), interval, deadline: self.now + TIMEOUT,
+            proceeding: false, purpose,
+        });
+        let _ = invite;
+        branch
+    }
+
+    fn respond(&mut self, req: &Msg, o: &Origin, code: u16, reason: &str, tag: Option<&str>, extra: &[(&str, String)], body: Option<(&str, Vec<u8>)>) {
+        let mut r = Msg::response(req, code, reason);
+        if let Some(t) = tag {
+            if code > 100 && req.tag("To").is_none() {
+                if let Some(h) = r.headers.iter_mut().find(|h| h.0.eq_ignore_ascii_case("To")) {
+                    h.1 = format!("{};tag={t}", h.1);
+                }
+            }
+        }
+        if (101..300).contains(&code) {
+            for rr in req.values("Record-Route") {
+                r.add("Record-Route", rr.to_string());
+            }
+        }
+        for (n, v) in extra {
+            r.add(n, v.clone());
+        }
+        if let Some((ct, b)) = body {
+            r.add("Content-Type", ct);
+            r.body = b;
+        }
+        let data = r.build();
+        if let Some(n) = &mut self.net {
+            n.send_response(self.now, o, &data);
+        }
+        let branch = req.get("Via").and_then(|v| sip::param(v, "branch")).unwrap_or("").to_string();
+        if req.method() != "ACK" {
+            self.answered.push_back((branch, req.method().to_string(), data, o.clone()));
+            if self.answered.len() > 64 {
+                self.answered.pop_front();
+            }
+        }
+    }
+
+    fn request(&self, method: &str, uri: &str, to: &str, call_id: &str, cseq: u32, from_tag: &str) -> Msg {
+        let mut m = Msg::request(method, uri);
+        m.add("Max-Forwards", "70");
+        for r in self.outbound_route() {
+            m.add("Route", r);
+        }
+        m.add("From", format!("<{}>;tag={from_tag}", self.impu));
+        m.add("To", to.to_string());
+        m.add("Call-ID", call_id.to_string());
+        m.add("CSeq", format!("{cseq} {method}"));
+        m.add("P-Preferred-Identity", format!("<{}>", self.impu));
+        m.add("P-Access-Network-Info", "IEEE-802.11");
+        m.add("User-Agent", "easyims-phone");
+        m
+    }
+
+    fn in_dialog(&self, d: &mut Dialog, method: &str) -> Msg {
+        if method != "ACK" && method != "CANCEL" {
+            d.cseq += 1;
+        }
+        let mut m = Msg::request(method, &d.target);
+        m.add("Max-Forwards", "70");
+        for r in &d.routes {
+            m.add("Route", r.clone());
+        }
+        m.add("From", format!("{};tag={}", d.local, d.local_tag));
+        m.add("To", if d.remote_tag.is_empty() { d.remote.clone() } else { format!("{};tag={}", d.remote, d.remote_tag) });
+        m.add("Call-ID", d.call_id.clone());
+        m.add("CSeq", format!("{} {method}", d.cseq));
+        m.add("User-Agent", "easyims-phone");
+        m
+    }
+
+    // ---------------------------------------------------------------- registration
+
+    fn empty_auth(&self) -> String {
+        format!("Digest username=\"{}@{}\",realm=\"{}\",uri=\"sip:{}\",nonce=\"\",response=\"\"", self.cfg.imsi, self.domain, self.domain, self.domain)
+    }
+
+    /// Sends a REGISTER: the first, a refresh, or the answer to a challenge.
+    fn register(&mut self, expires: u64) {
+        if self.net.is_none() {
+            return;
+        }
+        let empty = self.empty_auth();
+        let verify = self.verify.clone();
+        let f = self.flow.get_or_insert_with(|| Flow { offer: Offer::new(), auth: empty, verify, expires, tries: 0 });
+        f.tries += 1;
+        f.expires = expires;
+        if f.tries > 4 {
+            self.flow = None;
+            self.reg = Reg::Wait(self.now + 60_000);
+            self.events.push_back(Event::Unregistered { why: "registration keeps failing".into() });
+            return;
+        }
+        let (auth, client, verify) = (f.auth.clone(), f.offer.header(), f.verify.clone());
+        self.reg_cseq += 1;
+        let n = self.net.as_ref().unwrap();
+        let mut m = Msg::request("REGISTER", &format!("sip:{}", self.domain));
+        m.add("Max-Forwards", "70");
+        m.add("Route", format!("<sip:[{}]:{};lr>", n.pcscf, n.sec().map_or(5060, |s| s.ps)));
+        m.add("From", format!("<sip:{}@{}>;tag={}", self.cfg.imsi, self.domain, self.reg_tag));
+        m.add("To", format!("<sip:{}@{}>", self.cfg.imsi, self.domain));
+        m.add("Call-ID", self.reg_call_id.clone());
+        m.add("CSeq", format!("{} REGISTER", self.reg_cseq));
+        m.add("Contact", format!("{};+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\";+g.3gpp.smsip", self.contact()));
+        m.add("Expires", expires.to_string());
+        m.add("Authorization", auth);
+        m.add("Supported", "path,sec-agree");
+        m.add("Require", "sec-agree");
+        m.add("Proxy-Require", "sec-agree");
+        m.add("Security-Client", client);
+        if let Some(v) = verify {
+            m.add("Security-Verify", v);
+        }
+        m.add("Allow", "INVITE,ACK,CANCEL,BYE,PRACK,UPDATE,MESSAGE,OPTIONS,NOTIFY,INFO");
+        m.add("P-Access-Network-Info", "IEEE-802.11");
+        m.add("User-Agent", "easyims-phone");
+        self.send(m, Purpose::Register);
+    }
+
+    fn register_answer(&mut self, r: &Msg) {
+        match r.code() {
+            100..=199 => {}
+            200..=299 => {
+                let expires = self.flow.as_ref().map_or(EXPIRES, |f| f.expires);
+                let granted = r.values("Contact").iter().find_map(|c| sip::param(sip::after_uri(c), "expires").and_then(|e| e.parse::<u64>().ok()))
+                    .or_else(|| r.get("Expires").and_then(|e| e.parse().ok())).unwrap_or(expires);
+                if let Some(f) = self.flow.take() {
+                    if f.verify.is_some() {
+                        self.verify = f.verify;
+                    }
+                }
+                if expires == 0 || granted == 0 {
+                    self.reg = Reg::None;
+                    self.events.push_back(Event::Unregistered { why: "signed out".into() });
+                    return;
+                }
+                self.service_route = r.values("Service-Route").iter().map(|s| s.to_string()).collect();
+                let uris: Vec<String> = r.values("P-Associated-URI").iter().map(|u| uri_in(u)).collect();
+                if let Some(sip_uri) = uris.iter().find(|u| u.starts_with("sip:")) {
+                    self.impu = sip_uri.clone();
+                }
+                if let Some(u) = uris.iter().find(|u| u.starts_with("tel:")).or(uris.first()) {
+                    self.number = sip::user(u).to_string();
+                }
+                let was = self.registered();
+                self.reg = Reg::Done { until: self.now + granted * 1000, refresh: self.now + granted * 500 };
+                if !was {
+                    self.events.push_back(Event::Registered { number: self.number.clone() });
+                }
+            }
+            401 => self.challenge(r),
+            code => {
+                self.flow = None;
+                self.reg = Reg::Wait(self.now + 30_000);
+                self.events.push_back(Event::Unregistered { why: format!("registration refused: {code}") });
+            }
+        }
+    }
+
+    fn challenge(&mut self, r: &Msg) {
+        let Some(f) = &self.flow else { return };
+        let offer = f.offer.clone();
+        let www = r.get("WWW-Authenticate").unwrap_or("").to_string();
+        let raw = sip::digest(&www, "nonce").map(|n| n.to_string()).and_then(|n| Some((B64.decode(&n).ok()?, n)));
+        let Some((raw, nonce)) = raw.filter(|r| r.0.len() >= 32) else {
+            self.flow = None;
+            self.reg = Reg::Wait(self.now + 30_000);
+            self.events.push_back(Event::Unregistered { why: "a challenge we can't read".into() });
+            return;
+        };
+        let realm = sip::digest(&www, "realm").unwrap_or(&self.domain).to_string();
+        let user = format!("{}@{}", self.cfg.imsi, self.domain);
+        let uri = format!("sip:{}", self.domain);
+        let head = format!("Digest username=\"{user}\",realm=\"{realm}\",uri=\"{uri}\",nonce=\"{nonce}\",algorithm=AKAv1-MD5");
+        match self.sim.authenticate(&raw[..16], &raw[16..32]) {
+            Answer::BadMac => {
+                self.flow = None;
+                self.reg = Reg::Wait(self.now + 60_000);
+                self.events.push_back(Event::Unregistered { why: "the IMS network failed the SIM's check".into() });
+            }
+            Answer::Sync { auts } => {
+                // the same offer again, with AUTS: the network will challenge once more
+                self.flow.as_mut().unwrap().auth = format!("{head},response=\"\",auts=\"{}\"", B64.encode(auts));
+                self.register(self.flow.as_ref().unwrap().expires);
+            }
+            Answer::Ok { res, ck, ik } => {
+                self.events.push_back(Event::Sqn(self.sim.sqn));
+                let md5 = |s: &[u8]| crate::base::util::hex(&crate::base::crypto::md5(s));
+                let a1 = md5(&[format!("{user}:{realm}:").as_bytes(), &res].concat());
+                let a2 = md5(format!("REGISTER:{uri}").as_bytes());
+                let cnonce = sip_token();
+                let auth = if sip::digest(&www, "qop").is_some() {
+                    let d = md5(format!("{a1}:{nonce}:00000001:{cnonce}:auth:{a2}").as_bytes());
+                    format!("{head},qop=auth,nc=00000001,cnonce=\"{cnonce}\",response=\"{d}\"")
+                } else {
+                    format!("{head},response=\"{}\"", md5(format!("{a1}:{nonce}:{a2}").as_bytes()))
+                };
+                let servers: Vec<String> = r.values("Security-Server").iter().map(|s| s.to_string()).collect();
+                let Some(sa) = servers.iter().find_map(|s| offer.agree(s, &ck, &ik)) else {
+                    self.flow = None;
+                    self.reg = Reg::Wait(self.now + 60_000);
+                    self.events.push_back(Event::Unregistered { why: "the P-CSCF chose IPsec algorithms we don't have".into() });
+                    return;
+                };
+                self.net.as_mut().unwrap().add_sec(sa);
+                let f = self.flow.as_mut().unwrap();
+                f.auth = auth;
+                f.verify = Some(servers.join(", "));
+                let e = f.expires;
+                self.register(e);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- incoming SIP
+
+    fn sip(&mut self, m: Msg, o: Origin) {
+        if m.code() > 0 {
+            return self.response(m);
+        }
+        // a request we already answered: answer it again
+        let branch = m.get("Via").and_then(|v| sip::param(v, "branch")).unwrap_or("").to_string();
+        if m.method() != "ACK" {
+            if let Some(a) = self.answered.iter().find(|a| a.0 == branch && a.1 == m.method()) {
+                let (data, o) = (a.2.clone(), a.3.clone());
+                if let Some(n) = &mut self.net {
+                    n.send_response(self.now, &o, &data);
+                }
+                return;
+            }
+        }
+        match m.method() {
+            "INVITE" => self.invite(m, o),
+            "ACK" => self.ack(&m),
+            "CANCEL" => self.cancel(&m, &o),
+            "BYE" => self.bye(&m, &o),
+            "PRACK" => self.respond(&m, &o, 200, "OK", None, &[], None),
+            "UPDATE" => self.update(&m, &o),
+            "MESSAGE" => self.message(&m, &o),
+            "OPTIONS" | "NOTIFY" | "INFO" => self.respond(&m, &o, 200, "OK", Some(&sip_token()), &[], None),
+            _ => self.respond(&m, &o, 405, "Method Not Allowed", Some(&sip_token()), &[("Allow", "INVITE,ACK,CANCEL,BYE,PRACK,UPDATE,MESSAGE,OPTIONS,NOTIFY,INFO".into())], None),
+        }
+    }
+
+    fn ours(&self, m: &Msg) -> bool {
+        self.call.as_ref().is_some_and(|c| c.d.call_id == m.get("Call-ID").unwrap_or(""))
+    }
+
+    fn response(&mut self, r: Msg) {
+        let branch = r.get("Via").and_then(|v| sip::param(v, "branch")).unwrap_or("").to_string();
+        let Some(i) = self.txs.iter().position(|t| t.branch == branch && t.method == r.method()) else {
+            // a 2xx to our INVITE again: ACK it again
+            if r.method() == "INVITE" && (200..300).contains(&r.code()) && self.ours(&r) {
+                self.send_ack(&r);
+            }
+            return;
+        };
+        let code = r.code();
+        let purpose = Some(self.txs[i].purpose.clone());
+        if code < 200 {
+            self.txs[i].proceeding = true;
+            self.txs[i].next = Time::MAX;
+        } else {
+            self.txs.remove(i);
+        }
+        match purpose {
+            Some(Purpose::Register) => self.register_answer(&r),
+            Some(Purpose::Invite(id)) => self.invite_answer(id, &r),
+            Some(Purpose::Text(id)) => {
+                if code >= 300 {
+                    self.text_failed(id, &format!("refused: {code}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---------------------------------------------------------------- calls: outgoing
+
+    /// Calls a number. Emergency numbers are refused.
+    pub fn dial(&mut self, number: &str) -> Result<CallId, String> {
+        let number = number.trim();
+        if is_emergency(number) {
+            return Err("emergency calls are not possible with easyims".into());
+        }
+        if !number.chars().all(|c| c.is_ascii_digit() || "+*#".contains(c)) || number.is_empty() || number.len() > 20 {
+            return Err("not a phone number".into());
+        }
+        if !self.registered() {
+            return Err("not registered".into());
+        }
+        if self.call.is_some() {
+            return Err("already in a call".into());
+        }
+        let uri = if number.starts_with('+') { format!("tel:{number}") } else { format!("sip:{number}@{};user=phone", self.domain) };
+        let id = self.next_call;
+        self.next_call += 1;
+        let d = Dialog {
+            call_id: sip_token(), local_tag: sip_token(), remote_tag: String::new(), local: format!("<{}>", self.impu),
+            remote: format!("<{uri}>"), cseq: 1, target: uri.clone(), routes: self.outbound_route(),
+        };
+        let rtp_port = 30000 + 2 * (crate::base::crypto::random_spi() % 10000) as u16;
+        let mut c = Call {
+            id, state: CallState::Calling, outgoing: true, d, invite: Msg::request("INVITE", &uri), invite_origin: None, rtp_port,
+            session: u64::from(crate::base::crypto::random_spi()), version: 1, codec: None, target: None, stream: None,
+            answered_early: false, preconditions: false, remote_ready: true, rseq: 0, ok: None, since: self.now, cancelled: false,
+            pracked: vec![], ringing_sent: false,
+        };
+        let me = self.net.as_ref().unwrap().me;
+        let mut m = self.request("INVITE", &uri, &c.d.remote, &c.d.call_id, 1, &c.d.local_tag);
+        m.add("Contact", format!("{};+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\"", self.contact()));
+        m.add("Supported", "100rel");
+        m.add("Allow", "INVITE,ACK,CANCEL,BYE,PRACK,UPDATE,MESSAGE,OPTIONS,NOTIFY,INFO");
+        m.add("Accept-Contact", "*;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\"");
+        m.add("P-Preferred-Service", "urn:urn-7:3gpp-service.ims.icsi.mmtel");
+        m.add("Content-Type", "application/sdp");
+        m.body = Ours { addr: me, port: rtp_port, session: c.session, version: c.version, chosen: None, preconditions: None, direction: "sendrecv" }.text().into_bytes();
+        c.invite = m.clone();
+        self.call = Some(c);
+        let branch = self.send(m, Purpose::Invite(id));
+        // keep the INVITE as sent, with its Via, for CANCEL
+        if let Some(t) = self.txs.iter().find(|t| t.branch == branch) {
+            if let (Some(c), Some(sent)) = (&mut self.call, Msg::parse(&t.data)) {
+                c.invite = sent;
+            }
+        }
+        Ok(id)
+    }
+
+    fn invite_answer(&mut self, id: CallId, r: &Msg) {
+        let Some(c) = self.call.as_mut().filter(|c| c.id == id) else {
+            if (200..300).contains(&r.code()) {
+                self.send_ack(r);
+            }
+            return;
+        };
+        let code = r.code();
+        if code > 100 && c.d.remote_tag.is_empty() {
+            c.d.remote_tag = r.tag("To").unwrap_or("").to_string();
+            if let Some(t) = r.get("Contact") {
+                c.d.target = uri_in(t);
+            }
+            let mut rr: Vec<String> = r.values("Record-Route").iter().map(|s| s.to_string()).collect();
+            rr.reverse();
+            if !rr.is_empty() {
+                c.d.routes = rr;
+            }
+        }
+        if !r.body.is_empty() {
+            let ct = r.get("Content-Type").unwrap_or("").to_ascii_lowercase();
+            if let Some(remote) = Remote::parse(&r.body, &ct) {
+                if c.codec.is_none() {
+                    c.codec = remote.choose();
+                    c.stream = None;
+                }
+                c.target = remote.target().or(c.target);
+            }
+        }
+        match code {
+            100 => {}
+            101..=199 => {
+                if code == 180 || code == 183 {
+                    self.events.push_back(Event::Ringing { call: id });
+                }
+                // reliable provisional responses get a PRACK
+                let rseq = r.get("RSeq").and_then(|v| v.trim().parse::<u32>().ok());
+                let c = self.call.as_mut().unwrap();
+                if let (Some(rseq), true) = (rseq, r.values("Require").iter().any(|v| v.eq_ignore_ascii_case("100rel"))) {
+                    if !c.pracked.contains(&rseq) {
+                        c.pracked.push(rseq);
+                        let mut d = c.d.clone();
+                        let cseq = r.cseq().map_or(1, |x| x.0);
+                        let mut m = self.in_dialog(&mut d, "PRACK");
+                        m.add("RAck", format!("{rseq} {cseq} INVITE"));
+                        self.call.as_mut().unwrap().d = d;
+                        self.send(m, Purpose::InDialog);
+                    }
+                }
+            }
+            200..=299 => {
+                self.send_ack(r);
+                let c = self.call.as_mut().unwrap();
+                if c.cancelled {
+                    // answered while we were hanging up
+                    let mut d = c.d.clone();
+                    let m = self.in_dialog(&mut d, "BYE");
+                    self.send(m, Purpose::InDialog);
+                    self.call = None;
+                    self.events.push_back(Event::Ended { call: id, why: "hung up".into() });
+                    return;
+                }
+                if c.state != CallState::Talking {
+                    c.state = CallState::Talking;
+                    let codec = c.codec.as_ref().map_or("no common codec".into(), |x| x.name().to_string());
+                    self.events.push_back(Event::Answered { call: id, codec });
+                }
+            }
+            _ => {
+                // the transaction layer ACKs failures
+                self.send_ack_failure(r);
+                let why = match code {
+                    486 | 600 => "busy".to_string(),
+                    480 => "not available".to_string(),
+                    404 | 604 => "no such number".to_string(),
+                    487 => "cancelled".to_string(),
+                    408 => "no answer".to_string(),
+                    603 => "declined".to_string(),
+                    c => format!("failed: {c}"),
+                };
+                self.call = None;
+                self.events.push_back(Event::Ended { call: id, why });
+            }
+        }
+    }
+
+    /// ACK to a 2xx: a new transaction, in the dialog.
+    fn send_ack(&mut self, r: &Msg) {
+        let Some(c) = &mut self.call else { return };
+        let mut d = c.d.clone();
+        if d.remote_tag.is_empty() {
+            d.remote_tag = r.tag("To").unwrap_or("").to_string();
+        }
+        let cseq = r.cseq().map_or(1, |x| x.0);
+        let saved = d.cseq;
+        d.cseq = cseq;
+        let mut m = self.in_dialog(&mut d, "ACK");
+        d.cseq = saved;
+        let (via, _) = self.via(false);
+        m.headers.insert(0, ("Via".into(), via));
+        if let Some(n) = &mut self.net {
+            n.send_request(self.now, &m.build(), false);
+        }
+    }
+
+    /// ACK to a failure: same branch as the INVITE.
+    fn send_ack_failure(&mut self, r: &Msg) {
+        let Some(c) = &self.call else { return };
+        let inv = &c.invite;
+        let mut m = Msg::request("ACK", inv.uri());
+        if let Some(v) = inv.get("Via") {
+            m.add("Via", v.to_string());
+        }
+        m.add("Max-Forwards", "70");
+        for rt in inv.values("Route") {
+            m.add("Route", rt.to_string());
+        }
+        m.add("From", inv.get("From").unwrap_or("").to_string());
+        m.add("To", r.get("To").unwrap_or("").to_string());
+        m.add("Call-ID", inv.get("Call-ID").unwrap_or("").to_string());
+        m.add("CSeq", format!("{} ACK", inv.cseq().map_or(1, |x| x.0)));
+        if let Some(n) = &mut self.net {
+            n.send_request(self.now, &m.build(), false);
+        }
+    }
+
+    // ---------------------------------------------------------------- calls: incoming
+
+    fn invite(&mut self, m: Msg, o: Origin) {
+        let tag = sip_token();
+        if self.ours(&m) {
+            return self.reinvite(&m, &o);
+        }
+        if m.tag("To").is_some() {
+            return self.respond(&m, &o, 481, "Call/Transaction Does Not Exist", None, &[], None);
+        }
+        if self.call.is_some() {
+            return self.respond(&m, &o, 486, "Busy Here", Some(&tag), &[], None);
+        }
+        let ct = m.get("Content-Type").unwrap_or("").to_ascii_lowercase();
+        let offer = if m.body.is_empty() { None } else { Remote::parse(&m.body, &ct) };
+        let codec = offer.as_ref().and_then(|r| r.choose());
+        if offer.is_some() && codec.is_none() {
+            return self.respond(&m, &o, 488, "Not Acceptable Here", Some(&tag), &[("Warning", "305 easyims-phone \"AMR or AMR-WB only\"".into())], None);
+        }
+        let id = self.next_call;
+        self.next_call += 1;
+        let from = m.get("From").unwrap_or("").to_string();
+        let caller = sip::number(sip::uri_of(&from)).unwrap_or_else(|| sip::uri_of(&from).to_string());
+        let d = Dialog {
+            call_id: m.get("Call-ID").unwrap_or("").to_string(), local_tag: tag.clone(), remote_tag: m.tag("From").unwrap_or("").to_string(),
+            local: sip::split(m.get("To").unwrap_or(""), ';').first().map(|s| s.to_string()).unwrap_or_default(),
+            remote: sip::split(&from, ';').first().map(|s| s.to_string()).unwrap_or_default(),
+            cseq: crate::base::crypto::random_spi() % 10000, target: m.get("Contact").map(uri_in).unwrap_or_default(),
+            routes: m.values("Record-Route").iter().map(|s| s.to_string()).collect(),
+        };
+        let preconditions = offer.as_ref().is_some_and(|r| r.preconditions)
+            && (m.values("Supported").iter().chain(m.values("Require").iter()).any(|v| v.eq_ignore_ascii_case("precondition")));
+        let c = Call {
+            id, state: CallState::Incoming, outgoing: false, d, invite: m.clone(), invite_origin: Some(o.clone()),
+            rtp_port: 30000 + 2 * (crate::base::crypto::random_spi() % 10000) as u16, session: u64::from(crate::base::crypto::random_spi()), version: 1,
+            target: offer.as_ref().and_then(|r| r.target()), codec, stream: None, remote_ready: !preconditions || offer.as_ref().is_some_and(|r| r.ready),
+            answered_early: false, preconditions, rseq: 0, ok: None, since: self.now, cancelled: false, pracked: vec![], ringing_sent: false,
+        };
+        self.call = Some(c);
+        self.respond(&m, &o, 100, "Trying", None, &[], None);
+        if preconditions {
+            // our side is ready at once over Wi-Fi: say so in a reliable 183 with our answer
+            let sdp = self.our_sdp(true);
+            let rseq = self.next_rseq();
+            self.respond(&m, &o, 183, "Session Progress", Some(&tag), &[
+                ("Require", "100rel".into()), ("Require", "precondition".into()), ("RSeq", rseq.to_string()), ("Contact", self.contact()),
+                ("Allow", "INVITE,ACK,CANCEL,BYE,PRACK,UPDATE,MESSAGE,OPTIONS,NOTIFY,INFO".into()),
+            ], Some(("application/sdp", sdp)));
+            self.call.as_mut().unwrap().answered_early = true;
+        }
+        self.ring_if_ready();
+        self.events.push_back(Event::Incoming { call: id, from: caller });
+    }
+
+    fn next_rseq(&mut self) -> u32 {
+        let c = self.call.as_mut().unwrap();
+        c.rseq = if c.rseq == 0 { 1 + crate::base::crypto::random_spi() % 1000 } else { c.rseq + 1 };
+        c.rseq
+    }
+
+    /// Our SDP: an answer if we have a codec, else an offer.
+    fn our_sdp(&mut self, answer: bool) -> Vec<u8> {
+        let me = self.net.as_ref().unwrap().me;
+        let c = self.call.as_mut().unwrap();
+        let chosen = c.codec.clone().filter(|_| answer);
+        let pre = if c.preconditions { Some(c.remote_ready) } else { None };
+        let s = Ours { addr: me, port: c.rtp_port, session: c.session, version: c.version, chosen: chosen.as_ref(), preconditions: pre, direction: "sendrecv" }.text();
+        c.version += 1;
+        s.into_bytes()
+    }
+
+    /// Sends 180 once preconditions are met.
+    fn ring_if_ready(&mut self) {
+        let Some(c) = &self.call else { return };
+        if c.state != CallState::Incoming || c.ringing_sent || !c.remote_ready {
+            return;
+        }
+        let (m, o, tag) = (c.invite.clone(), c.invite_origin.clone().unwrap(), c.d.local_tag.clone());
+        self.call.as_mut().unwrap().ringing_sent = true;
+        self.respond(&m, &o, 180, "Ringing", Some(&tag), &[("Contact", self.contact())], None);
+    }
+
+    /// Picks up a ringing call.
+    pub fn answer(&mut self) -> Result<(), String> {
+        let Some(c) = &self.call else { return Err("no call".into()) };
+        if c.state != CallState::Incoming {
+            return Err("not ringing".into());
+        }
+        let (m, o, tag, early) = (c.invite.clone(), c.invite_origin.clone().unwrap(), c.d.local_tag.clone(), c.answered_early);
+        // the answer if it hasn't gone yet; an offer if they didn't make one
+        let body = if early { None } else { Some(("application/sdp", self.our_sdp(self.call.as_ref().unwrap().codec.is_some()))) };
+        let mut r = Msg::response(&m, 200, "OK");
+        if let Some(h) = r.headers.iter_mut().find(|h| h.0.eq_ignore_ascii_case("To")) {
+            if !h.1.contains("tag=") {
+                h.1 = format!("{};tag={tag}", h.1);
+            }
+        }
+        for rr in m.values("Record-Route") {
+            r.add("Record-Route", rr.to_string());
+        }
+        r.add("Contact", format!("{};+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\"", self.contact()));
+        r.add("Supported", "100rel");
+        if let Some((ct, b)) = body {
+            r.add("Content-Type", ct);
+            r.body = b;
+        }
+        let data = r.build();
+        if let Some(n) = &mut self.net {
+            n.send_response(self.now, &o, &data);
+        }
+        let c = self.call.as_mut().unwrap();
+        c.ok = Some((data, o, self.now + T1, T1));
+        c.state = CallState::Talking;
+        let (id, codec) = (c.id, c.codec.as_ref().map_or("".into(), |x| x.name().to_string()));
+        self.events.push_back(Event::Answered { call: id, codec });
+        Ok(())
+    }
+
+    fn ack(&mut self, m: &Msg) {
+        if !self.ours(m) {
+            return;
+        }
+        let c = self.call.as_mut().unwrap();
+        c.ok = None;
+        // a late offer: the answer is in the ACK
+        if !m.body.is_empty() {
+            let ct = m.get("Content-Type").unwrap_or("").to_ascii_lowercase();
+            if let Some(r) = Remote::parse(&m.body, &ct) {
+                c.codec = r.choose();
+                c.target = r.target();
+                c.stream = None;
+            }
+        }
+    }
+
+    fn cancel(&mut self, m: &Msg, o: &Origin) {
+        let tag = sip_token();
+        if !self.ours(m) || self.call.as_ref().is_some_and(|c| c.state != CallState::Incoming) {
+            return self.respond(m, o, 481, "Call/Transaction Does Not Exist", Some(&tag), &[], None);
+        }
+        self.respond(m, o, 200, "OK", Some(&tag), &[], None);
+        let c = self.call.take().unwrap();
+        self.respond(&c.invite, c.invite_origin.as_ref().unwrap(), 487, "Request Terminated", Some(&c.d.local_tag), &[], None);
+        self.events.push_back(Event::Ended { call: c.id, why: "missed call".into() });
+    }
+
+    fn bye(&mut self, m: &Msg, o: &Origin) {
+        if !self.ours(m) {
+            return self.respond(m, o, 481, "Call/Transaction Does Not Exist", None, &[], None);
+        }
+        self.respond(m, o, 200, "OK", None, &[], None);
+        let c = self.call.take().unwrap();
+        self.events.push_back(Event::Ended { call: c.id, why: "the other side hung up".into() });
+    }
+
+    /// A new offer in the dialog: answer it, with the same or a new codec.
+    fn renegotiate(&mut self, m: &Msg) -> Option<Vec<u8>> {
+        let c = self.call.as_mut()?;
+        if m.body.is_empty() {
+            // they want our offer
+            return Some(self.our_sdp(false));
+        }
+        let ct = m.get("Content-Type").unwrap_or("").to_ascii_lowercase();
+        let r = Remote::parse(&m.body, &ct)?;
+        let codec = r.choose()?;
+        if r.ready {
+            c.remote_ready = true;
+        }
+        if c.codec.as_ref() != Some(&codec) {
+            c.codec = Some(codec);
+            c.stream = None;
+        }
+        c.target = r.target().or(c.target);
+        Some(self.our_sdp(true))
+    }
+
+    fn reinvite(&mut self, m: &Msg, o: &Origin) {
+        let tag = self.call.as_ref().unwrap().d.local_tag.clone();
+        match self.renegotiate(m) {
+            Some(sdp) => self.respond(m, o, 200, "OK", Some(&tag), &[("Contact", self.contact())], Some(("application/sdp", sdp))),
+            None => self.respond(m, o, 488, "Not Acceptable Here", Some(&tag), &[], None),
+        }
+    }
+
+    fn update(&mut self, m: &Msg, o: &Origin) {
+        if !self.ours(m) {
+            return self.respond(m, o, 481, "Call/Transaction Does Not Exist", None, &[], None);
+        }
+        let tag = self.call.as_ref().unwrap().d.local_tag.clone();
+        if m.body.is_empty() {
+            return self.respond(m, o, 200, "OK", Some(&tag), &[("Contact", self.contact())], None);
+        }
+        match self.renegotiate(m) {
+            Some(sdp) => {
+                self.respond(m, o, 200, "OK", Some(&tag), &[("Contact", self.contact())], Some(("application/sdp", sdp)));
+                self.ring_if_ready();
+            }
+            None => self.respond(m, o, 488, "Not Acceptable Here", Some(&tag), &[], None),
+        }
+    }
+
+    /// Ends the call: CANCEL, decline or BYE, whichever fits.
+    pub fn hang_up(&mut self) {
+        let Some(c) = &mut self.call else { return };
+        let id = c.id;
+        match (c.state, c.outgoing) {
+            (CallState::Calling, _) => {
+                if c.cancelled {
+                    return;
+                }
+                c.cancelled = true;
+                let inv = c.invite.clone();
+                let mut m = Msg::request("CANCEL", inv.uri());
+                if let Some(v) = inv.get("Via") {
+                    m.add("Via", v.to_string());
+                }
+                m.add("Max-Forwards", "70");
+                for r in inv.values("Route") {
+                    m.add("Route", r.to_string());
+                }
+                for h in ["From", "To", "Call-ID"] {
+                    m.add(h, inv.get(h).unwrap_or("").to_string());
+                }
+                m.add("CSeq", format!("{} CANCEL", inv.cseq().map_or(1, |x| x.0)));
+                let data = m.build();
+                if let Some(n) = &mut self.net {
+                    n.send_request(self.now, &data, false);
+                }
+                let branch = inv.get("Via").and_then(|v| sip::param(v, "branch")).unwrap_or("").to_string();
+                self.txs.push(ClientTx { branch, method: "CANCEL".into(), data, next: self.now + T1, interval: T1, deadline: self.now + TIMEOUT, proceeding: false, purpose: Purpose::Cancel });
+                // give the far end a while to say 487; then it's over anyway
+                self.events.push_back(Event::Ended { call: id, why: "hung up".into() });
+                let c = self.call.as_mut().unwrap();
+                c.since = self.now;
+            }
+            (CallState::Incoming, _) => {
+                let (m, o, tag) = (c.invite.clone(), c.invite_origin.clone().unwrap(), c.d.local_tag.clone());
+                self.call = None;
+                self.respond(&m, &o, 603, "Decline", Some(&tag), &[], None);
+                self.events.push_back(Event::Ended { call: id, why: "declined".into() });
+            }
+            (CallState::Talking, _) => {
+                let mut d = c.d.clone();
+                let m = self.in_dialog(&mut d, "BYE");
+                self.call = None;
+                self.send(m, Purpose::InDialog);
+                self.events.push_back(Event::Ended { call: id, why: "hung up".into() });
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- sound
+
+    /// 20 ms of what we say (16 kHz). Sent if a call has media.
+    pub fn send_audio(&mut self, pcm: &[i16; FRAME]) {
+        let Some(c) = &mut self.call else { return };
+        let (Some(codec), Some(target)) = (&c.codec, c.target) else { return };
+        if c.state != CallState::Talking && !(c.outgoing && c.target.is_some()) {
+            return;
+        }
+        let s = c.stream.get_or_insert_with(|| Stream::new(codec.clone()));
+        let p = s.encode(pcm);
+        let port = c.rtp_port;
+        if let Some(n) = &mut self.net {
+            n.send_udp(port, target, &p);
+        }
+    }
+
+    /// Sends a key (0-9, * or #) as a tone in the call, as RFC 4733 events.
+    pub fn press(&mut self, key: char) -> Result<(), String> {
+        let event = super::rtp::event(key).ok_or("only 0-9, * and #")?;
+        let c = self.call.as_mut().filter(|c| c.state == CallState::Talking).ok_or("not in a call")?;
+        let codec = c.codec.clone().ok_or("the call has no sound yet")?;
+        let s = c.stream.get_or_insert_with(|| Stream::new(codec));
+        if s.press(event) { Ok(()) } else { Err("the other phone doesn't take keypad tones".into()) }
+    }
+
+    /// The next 20 ms to play (16 kHz): silence when there's nothing.
+    pub fn take_audio(&mut self) -> [i16; FRAME] {
+        match self.call.as_mut().and_then(|c| c.stream.as_mut()) {
+            Some(s) => s.next(),
+            None => [0; FRAME],
+        }
+    }
+
+    // ---------------------------------------------------------------- texts
+
+    /// Sends a text. Its result comes as `Event::TextSent` with this ID.
+    pub fn send_text(&mut self, to: &str, text: &str) -> Result<u32, String> {
+        let to = to.trim();
+        if to.is_empty() || !to.chars().all(|c| c.is_ascii_digit() || c == '+') || to.len() > 20 {
+            return Err("not a phone number".into());
+        }
+        if !self.registered() {
+            return Err("not registered".into());
+        }
+        if text.is_empty() {
+            return Err("empty".into());
+        }
+        let id = self.next_text;
+        self.next_text += 1;
+        self.concat_ref = self.concat_ref.wrapping_add(1);
+        let mut waiting = vec![];
+        for p in sms::encode(text, self.concat_ref) {
+            self.tp_mr = self.tp_mr.wrapping_add(1);
+            self.rp_ref = self.rp_ref.wrapping_add(1);
+            let rp = sms::rp_data(self.rp_ref, &self.cfg.smsc, &sms::submit(self.tp_mr, to, &p, false));
+            waiting.push(self.rp_ref);
+            self.send_rp(rp, Purpose::Text(id));
+        }
+        self.sending.push(Sending { id, waiting, deadline: self.now + TEXT_TIMEOUT });
+        Ok(id)
+    }
+
+    fn send_rp(&mut self, rp: Vec<u8>, purpose: Purpose) {
+        let uri = format!("tel:+{}", self.cfg.smsc);
+        let call_id = sip_token();
+        let mut m = self.request("MESSAGE", &uri, &format!("<{uri}>"), &call_id, 1, &sip_token());
+        m.add("Request-Disposition", "no-fork");
+        m.add("Accept-Contact", "*;+g.3gpp.smsip");
+        m.add("Content-Type", sms::CONTENT_TYPE);
+        m.body = rp;
+        self.send(m, purpose);
+    }
+
+    fn text_failed(&mut self, id: u32, why: &str) {
+        if let Some(i) = self.sending.iter().position(|s| s.id == id) {
+            self.sending.remove(i);
+            self.events.push_back(Event::TextSent { id, ok: false, why: why.into() });
+        }
+    }
+
+    fn message(&mut self, m: &Msg, o: &Origin) {
+        let tag = sip_token();
+        if !m.get("Content-Type").unwrap_or("").to_ascii_lowercase().starts_with(sms::CONTENT_TYPE) {
+            // a plain text page: show it
+            if m.get("Content-Type").unwrap_or("").to_ascii_lowercase().starts_with("text/plain") {
+                self.respond(m, o, 200, "OK", Some(&tag), &[], None);
+                let from = sip::number(sip::uri_of(m.get("From").unwrap_or(""))).unwrap_or_default();
+                self.events.push_back(Event::Text { from, text: String::from_utf8_lossy(&m.body).into(), time: None });
+                return;
+            }
+            return self.respond(m, o, 415, "Unsupported Media Type", Some(&tag), &[("Accept", sms::CONTENT_TYPE.into())], None);
+        }
+        self.respond(m, o, 200, "OK", Some(&tag), &[], None);
+        match sms::parse(&m.body) {
+            Some(sms::Rp::Deliver { reference, from, time, text, part }) => {
+                match part {
+                    None => self.events.push_back(Event::Text { from, text, time }),
+                    Some((r, n, k)) => {
+                        let e = self.parts.entry((from.clone(), r)).or_insert((self.now, n, HashMap::new()));
+                        e.2.insert(k, text);
+                        if e.2.len() >= e.1 as usize {
+                            let (_, n, ps) = self.parts.remove(&(from.clone(), r)).unwrap();
+                            let whole: String = (1..=n).filter_map(|k| ps.get(&k).cloned()).collect();
+                            self.events.push_back(Event::Text { from, text: whole, time });
+                        }
+                    }
+                }
+                self.send_rp(sms::rp_ack(reference), Purpose::RpAck);
+            }
+            Some(sms::Rp::Report { reference, .. }) => self.send_rp(sms::rp_ack(reference), Purpose::RpAck),
+            Some(sms::Rp::Bad { reference }) => self.send_rp(sms::rp_error(reference, 111), Purpose::RpAck),
+            Some(sms::Rp::Ack { reference }) => {
+                if let Some(i) = self.sending.iter().position(|s| s.waiting.contains(&reference)) {
+                    let s = &mut self.sending[i];
+                    s.waiting.retain(|r| *r != reference);
+                    if s.waiting.is_empty() {
+                        let id = s.id;
+                        self.sending.remove(i);
+                        self.events.push_back(Event::TextSent { id, ok: true, why: String::new() });
+                    }
+                }
+            }
+            Some(sms::Rp::Error { reference, cause }) => {
+                if let Some(s) = self.sending.iter().find(|s| s.waiting.contains(&reference)) {
+                    let id = s.id;
+                    let why = match cause {
+                        1 => "no such number".to_string(),
+                        42 => "the network is busy".to_string(),
+                        c => format!("refused (cause {c})"),
+                    };
+                    self.text_failed(id, &why);
+                }
+            }
+            None => {}
+        }
+    }
+
+    // ---------------------------------------------------------------- timers
+
+    fn timers(&mut self) {
+        let now = self.now;
+        // resend unanswered requests; give up on silent ones
+        let mut gone = vec![];
+        let mut resend = vec![];
+        for t in &mut self.txs {
+            if now >= t.deadline && !(t.proceeding && t.method == "INVITE") {
+                gone.push((t.branch.clone(), t.purpose.clone()));
+            } else if now >= t.next {
+                resend.push(t.data.clone());
+                t.interval = if t.method == "INVITE" { t.interval * 2 } else { (t.interval * 2).min(T2) };
+                t.next = now + t.interval;
+            }
+        }
+        for d in resend {
+            if let Some(n) = &mut self.net {
+                n.send_request(now, &d, false);
+            }
+        }
+        self.txs.retain(|t| !gone.iter().any(|g| g.0 == t.branch));
+        for (_, p) in gone {
+            match p {
+                Purpose::Register => {
+                    self.flow = None;
+                    self.reg = Reg::Wait(now + 30_000);
+                    self.events.push_back(Event::Unregistered { why: "the P-CSCF doesn't answer".into() });
+                }
+                Purpose::Invite(id) => {
+                    if self.call.as_ref().is_some_and(|c| c.id == id) {
+                        let cancelled = self.call.as_ref().unwrap().cancelled;
+                        self.call = None;
+                        if !cancelled {
+                            self.events.push_back(Event::Ended { call: id, why: "no answer from the network".into() });
+                        }
+                    }
+                }
+                Purpose::Text(id) => self.text_failed(id, "no answer from the network"),
+                _ => {}
+            }
+        }
+        // our 200 to an INVITE, until ACK
+        let mut ok_resend = None;
+        if let Some(c) = &mut self.call {
+            if let Some((data, o, next, interval)) = &mut c.ok {
+                if now >= *next {
+                    if *interval >= TIMEOUT / 2 {
+                        c.ok = None;
+                    } else {
+                        ok_resend = Some((data.clone(), o.clone()));
+                        *interval = (*interval * 2).min(T2);
+                        *next = now + *interval;
+                    }
+                }
+            }
+            // ringing too long, or a cancelled call whose 487 never came
+            let id = c.id;
+            if c.state == CallState::Incoming && now > c.since + RING {
+                self.hang_up();
+                let _ = id;
+            } else if c.cancelled && now > c.since + TIMEOUT {
+                self.call = None;
+            } else if c.state == CallState::Incoming && !c.ringing_sent && now > c.since + 5_000 {
+                // preconditions that never came: ring anyway
+                c.remote_ready = true;
+                self.ring_if_ready();
+            }
+        }
+        if let Some((d, o)) = ok_resend {
+            if let Some(n) = &mut self.net {
+                n.send_response(now, &o, &d);
+            }
+        }
+        // registration
+        match self.reg {
+            Reg::Done { refresh, .. } if now >= refresh && self.flow.is_none() => {
+                if let Reg::Done { until, .. } = self.reg {
+                    self.reg = Reg::Done { until, refresh: now + 60_000 };
+                }
+                self.register(EXPIRES);
+            }
+            Reg::Done { until, .. } if now >= until => {
+                self.reg = Reg::None;
+                self.events.push_back(Event::Unregistered { why: "the registration ran out".into() });
+            }
+            Reg::Wait(at) if now >= at && self.net.is_some() => {
+                self.reg = Reg::None;
+                self.register(EXPIRES);
+            }
+            _ => {}
+        }
+        // texts
+        let late: Vec<u32> = self.sending.iter().filter(|s| now >= s.deadline).map(|s| s.id).collect();
+        for id in late {
+            self.text_failed(id, "the centre never confirmed it");
+        }
+        self.parts.retain(|_, v| now < v.0 + 600_000);
+    }
+}
+
+fn sip_token() -> String {
+    crate::base::util::hex(&crate::base::crypto::random::<8>())
+}
