@@ -85,9 +85,16 @@ pub fn connect(dir: &Path) -> Result<Connection, String> {
     crate::sim::store::private_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let path = dir.join("easyims.db");
     let e = |e: rusqlite::Error| format!("{}: {e}", path.display());
-    if !path.exists() {
-        // private from the start: SQLite would create it with the umask
-        crate::sim::store::write_private(&path, b"").map_err(|e| format!("{}: {e}", path.display()))?;
+    // private from the start: SQLite would create it with the umask. Never replaced, as
+    // another process may have just created and opened it.
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    match o.open(&path) {
+        Ok(_) => {}
+        Err(x) if x.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(x) => return Err(format!("{}: {x}", path.display())),
     }
     let c = Connection::open(&path).map_err(e)?;
     // other processes (easyims sim, easyims log) use it while the server runs

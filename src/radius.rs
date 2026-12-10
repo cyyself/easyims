@@ -230,6 +230,8 @@ struct Request {
 struct Conversation {
     eap: Eap,
     client: usize,
+    /// The service its first request asked for, which the SIM was checked for.
+    wifi: bool,
     deadline: Time,
 }
 
@@ -369,7 +371,7 @@ impl Radius {
 
     // ---- login ----
 
-    fn access(&mut self, now: Time, req: Request, p: &Packet, auth: &mut dyn AuthSource) {
+    fn access(&mut self, now: Time, mut req: Request, p: &Packet, auth: &mut dyn AuthSource) {
         let packet = p.joined(EAP_MESSAGE);
         let reject = |id: u8| [4, id, 0, 4];
         let mut c;
@@ -380,6 +382,8 @@ impl Radius {
                     Some(c) => c,
                     None => return self.answer(&req, ACCESS_REJECT, &reject(*packet.get(1).unwrap_or(&0)), &[]),
                 };
+                // later requests may leave NAS-Port-Type out: the first one decides
+                req.wifi = c.wifi;
                 c.eap.response(auth, &packet)
             }
             None => {
@@ -391,7 +395,7 @@ impl Radius {
                 }
                 // from an access point it's a Wi-Fi login; from strongSwan, Wi-Fi Calling
                 let service = if req.wifi { crate::sim::store::Service::Wifi } else { crate::sim::store::Service::VoWifi };
-                c = Conversation { eap: Eap::with_sim(&packet[5..]).for_service(service), client: req.client, deadline: now + CONVERSATION };
+                c = Conversation { eap: Eap::with_sim(&packet[5..]).for_service(service), client: req.client, wifi: req.wifi, deadline: now + CONVERSATION };
                 c.eap.start(auth)
             }
         };

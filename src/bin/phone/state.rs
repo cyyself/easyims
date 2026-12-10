@@ -4,6 +4,7 @@
 use easyims::phone::engine::Event;
 use easyims::phone::runner::{self, Command, Handle, Report};
 use easyims::phone::settings::{write_private, Settings};
+use easyims::phone::sim::sqn_from_string;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -88,6 +89,8 @@ pub struct State {
     handed: Vec<(String, usize)>,
     sending: BTreeMap<u32, (String, usize)>,
     pub commands: Option<std::sync::mpsc::Sender<Command>>,
+    /// Counts phones started: a replaced one's reports are mostly ignored.
+    runner: u64,
     pub quit: bool,
 }
 
@@ -207,6 +210,24 @@ impl State {
         self.changed();
     }
 
+    /// A report from the phone started as `runner`, for this SIM. One since replaced may only
+    /// save its SIM's SQN and its incoming texts.
+    fn report_from(&mut self, runner: u64, imsi: &str, r: Report) {
+        if let Report::Event(Event::Sqn(sqn)) = &r {
+            // before anything else, as a SIM would; never to another SIM, never backwards
+            if imsi == self.settings.imsi {
+                let mut v = sqn_from_string(&self.settings.sqn);
+                v.iter_mut().zip(sqn).for_each(|(a, b)| *a = (*a).max(*b));
+                self.settings.set_sqn(&v);
+                self.save_settings();
+            }
+            return;
+        }
+        if runner == self.runner || matches!(r, Report::Event(Event::Text { .. })) {
+            self.report(r);
+        }
+    }
+
     fn event(&mut self, e: Event) {
         match e {
             Event::Status(s) => self.status = s,
@@ -218,11 +239,7 @@ impl State {
                 self.registered = false;
                 self.status = why;
             }
-            Event::Sqn(sqn) => {
-                // before anything else, as a SIM would
-                self.settings.set_sqn(&sqn);
-                self.save_settings();
-            }
+            Event::Sqn(_) => {}
             Event::Incoming { from, .. } => {
                 self.call = Some(Call { state: "ringing", number: from, incoming: true, answered: None, codec: String::new() });
             }
@@ -256,7 +273,7 @@ pub fn load(dir: PathBuf) -> Shared {
     let history = std::fs::read(dir.join("history.json")).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
     let s = State {
         dir, settings, version: 1, status: "not set up yet".into(), registered: false, number: String::new(), call: None, history,
-        media: None, listener: 0, handed: vec![], sending: BTreeMap::new(), commands: None, quit: false,
+        media: None, listener: 0, handed: vec![], sending: BTreeMap::new(), commands: None, runner: 0, quit: false,
     };
     Arc::new((Mutex::new(s), Condvar::new()))
 }
@@ -269,7 +286,14 @@ pub fn connect(shared: &Shared) {
         let _ = c.send(Command::Quit);
     }
     (s.registered, s.call) = (false, None);
+    s.runner += 1;
+    // the old phone's texts get no result now
+    let lost: Vec<_> = std::mem::take(&mut s.handed).into_iter().chain(std::mem::take(&mut s.sending).into_values()).collect();
+    for (n, i) in lost {
+        s.mark(&n, i, "the phone restarted");
+    }
     let Some(cfg) = s.settings.config() else { return };
+    let (runner, imsi) = (s.runner, cfg.imsi.clone());
     let sh = shared.clone();
     let wake = move || sh.1.notify_all();
     match runner::start(cfg, &s.settings.epdg, (s.settings.ike_port, s.settings.natt_port), wake) {
@@ -281,27 +305,56 @@ pub fn connect(shared: &Shared) {
             cv.notify_all();
             drop(s);
             let sh = shared.clone();
-            std::thread::spawn(move || pump(sh, h));
+            std::thread::spawn(move || pump(sh, h, runner, imsi));
         }
         Err(e) => s.status = format!("can't start: {e}"),
     }
 }
 
 /// Takes the phone's reports.
-fn pump(shared: Shared, h: Handle) {
+fn pump(shared: Shared, h: Handle, runner: u64, imsi: String) {
     let (lock, cv) = &*shared;
     loop {
         let r = h.reports.recv_timeout(Duration::from_millis(200));
         let mut s = lock.lock().unwrap();
         match r {
             Ok(Report::Stopped) => return,
-            Ok(r) => s.report(r),
+            Ok(r) => s.report_from(runner, &imsi, r),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(_) => return,
         }
         while let Ok(r) = h.reports.try_recv() {
-            s.report(r);
+            s.report_from(runner, &imsi, r);
         }
         cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_replaced_phone_is_mostly_ignored() {
+        let dir = std::env::temp_dir().join(format!("easyims-phone-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sh = load(dir.clone());
+        let mut s = sh.0.lock().unwrap();
+        (s.settings.imsi, s.runner) = ("001010000000002".into(), 2);
+        let mut sqn = [0; 32];
+        sqn[1] = 64;
+        // the old phone was another SIM: its SQN isn't this one's
+        s.report_from(1, "001010000000001", Report::Event(Event::Sqn(sqn)));
+        assert_eq!(sqn_from_string(&s.settings.sqn)[1], 0);
+        s.report_from(1, "001010000000001", Report::Event(Event::Registered { number: "1".into() }));
+        assert!(!s.registered);
+        s.report_from(2, "001010000000002", Report::Event(Event::Sqn(sqn)));
+        // a late, older SQN never takes it back
+        s.report_from(1, "001010000000002", Report::Event(Event::Sqn([0; 32])));
+        assert_eq!(sqn_from_string(&s.settings.sqn)[1], 64);
+        s.report_from(2, "001010000000002", Report::Event(Event::Registered { number: "2".into() }));
+        assert!(s.registered);
+        drop(s);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

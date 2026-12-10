@@ -473,7 +473,7 @@ impl Ims {
             b += " CANCEL";
         }
         let Some(t) = self.client.get(&b) else { return };
-        if t.remote.is_some() || t.peer.0 != flow.peer.0 || m.method() != t.msg.method() {
+        if t.remote.is_some() || t.peer.0 != flow.peer.0 || t.sec != flow.sec || m.method() != t.msg.method() {
             return;
         }
         self.client_answer(now, &b, m);

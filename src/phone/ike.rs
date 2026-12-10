@@ -313,7 +313,7 @@ impl Tunnel {
     pub fn poll(&mut self, now: Time) {
         if let Stage::Idle(at) = self.stage {
             if now >= at {
-                self.start(now, self.group, None);
+                self.start(now, self.group);
             }
             return;
         }
@@ -342,19 +342,14 @@ impl Tunnel {
         }
     }
 
-    fn start(&mut self, now: Time, group: u16, cookie: Option<&[u8]>) {
+    fn start(&mut self, now: Time, group: u16) {
         self.reset();
         self.group = group;
         let Some(dh) = Dh::new(group) else { return self.fail(now, format!("no Diffie-Hellman group {group}")) };
-        if cookie.is_none() {
-            self.spi_i = u64::from_be_bytes(random());
-        }
+        self.spi_i = u64::from_be_bytes(random());
         (self.spi_r, self.my_id, self.their_id) = (0, 0, 0);
         let ni = random_vec(32);
         let mut p = Payloads::default();
-        if let Some(c) = cookie {
-            p.notify(N_COOKIE, c);
-        }
         p.add(P_SA, build_sa(&ike_offer()));
         p.add(P_KE, [&group.to_be_bytes()[..], &[0, 0], &dh.public].concat());
         p.add(P_NONCE, ni.clone());
@@ -365,7 +360,23 @@ impl Tunnel {
         let body = p.build();
         let mut m = Header { spi_i: self.spi_i, spi_r: 0, next: p.first(), exchange: SA_INIT, flags: INITIATOR, id: 0 }.build(body.len());
         m.extend(body);
-        self.stage = Stage::Init { dh, group, ni, msg1: m.clone(), cookie: cookie.is_some() };
+        self.stage = Stage::Init { dh, group, ni, msg1: m.clone(), cookie: false };
+        self.request(now, vec![m]);
+    }
+
+    /// The same IKE_SA_INIT again with the ePDG's cookie first (RFC 7296 2.6): the cookie
+    /// covers our Ni, so nothing else may change.
+    fn cookie_retry(&mut self, now: Time, c: &[u8]) {
+        let Stage::Init { msg1, cookie, .. } = &mut self.stage else { return };
+        let Some(mut p) = Header::parse(msg1).and_then(|h| Payloads::parse(h.next, &msg1[Header::LEN..])) else { return };
+        let mut n = Payloads::default();
+        n.notify(N_COOKIE, c);
+        p.0.insert(0, n.0.remove(0));
+        let body = p.build();
+        let mut m = Header { spi_i: self.spi_i, spi_r: 0, next: p.first(), exchange: SA_INIT, flags: INITIATOR, id: 0 }.build(body.len());
+        m.extend(body);
+        (*msg1, *cookie) = (m.clone(), true);
+        self.my_id = 0;
         self.request(now, vec![m]);
     }
 
@@ -508,15 +519,15 @@ impl Tunnel {
         let Some(p) = Payloads::parse(h.next, &m[Header::LEN..]) else { return };
         if let Some(c) = p.notification(N_COOKIE) {
             if c.len() <= 64 && !*cookie {
-                let (g, c) = (*group, c.to_vec());
-                self.start(now, g, Some(&c));
+                let c = c.to_vec();
+                self.cookie_retry(now, &c);
             }
             return;
         }
         if let Some(g) = p.notification(N_INVALID_KE) {
             let g = <[u8; 2]>::try_from(g).map_or(0, u16::from_be_bytes);
             if g != *group && ike_offer().transforms.iter().any(|t| t.kind == 4 && t.id == g) {
-                return self.start(now, g, None);
+                return self.start(now, g);
             }
             return self.fail(now, "the ePDG wants a Diffie-Hellman group we don't have");
         }
@@ -699,11 +710,58 @@ impl Tunnel {
             }
             _ => {}
         }
-        let m = self.seal(h.exchange, RESPONSE, h.id, &reply);
+        // I is the SA's original initiator, set on our answers too (RFC 7296 3.1)
+        let m = self.seal(h.exchange, INITIATOR | RESPONSE, h.id, &reply);
         self.last_answer = vec![m.clone()];
         self.send(m);
         if down {
             self.fail(now, "the ePDG closed the tunnel");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn card() -> Sim {
+        Sim::new("001010000000001", &[1; 16], &[2; 16]).unwrap()
+    }
+
+    fn payloads(m: &[u8]) -> Payloads {
+        Payloads::parse(Header::parse(m).unwrap().next, &m[Header::LEN..]).unwrap()
+    }
+
+    #[test]
+    fn cookie_retry_keeps_the_first_message() {
+        let mut t = Tunnel::new("0001010000000001@nai".into(), 0);
+        t.poll(0);
+        let (_, first) = t.out.pop_front().unwrap();
+        let h = Header::parse(&first).unwrap();
+        let mut p = Payloads::default();
+        p.notify(N_COOKIE, &[7; 32]);
+        let body = p.build();
+        let mut r = Header { spi_i: h.spi_i, spi_r: 0, next: p.first(), exchange: SA_INIT, flags: RESPONSE, id: 0 }.build(body.len());
+        r.extend(body);
+        t.receive(1, 500, &r, &mut card());
+        let (_, again) = t.out.pop_front().unwrap();
+        assert_eq!(Header::parse(&again).unwrap().spi_i, h.spi_i);
+        let (a, b) = (payloads(&first), payloads(&again));
+        assert_eq!(b.0[0], p.0[0]);
+        assert_eq!(&b.0[1..], &a.0[..]);
+    }
+
+    #[test]
+    fn answers_carry_the_initiator_flag() {
+        let mut t = Tunnel::new("0001010000000001@nai".into(), 0);
+        let k = Keys { cipher: crate::base::crypto::Cipher::AesCbc(16), integ: Some(crate::base::crypto::Integ { hash: Hash::Sha256, icv: 16 }), ek: vec![3; 16], ak: vec![4; 32] };
+        t.keys = Some(SaKeys { prf: Hash::Sha256, d: vec![], tx: k.clone(), rx: k, pi: vec![], pr: vec![], counter: 0 });
+        (t.stage, t.spi_i, t.spi_r) = (Stage::Up, 1, 2);
+        // a liveness check from the ePDG, the SA's responder: neither flag
+        let dpd = t.seal(INFORMATIONAL, 0, 0, &Payloads::default());
+        t.receive(1, 500, &dpd, &mut card());
+        let (_, m) = t.out.pop_front().unwrap();
+        let h = Header::parse(&m).unwrap();
+        assert_eq!((h.flags, h.id), (INITIATOR | RESPONSE, 0));
     }
 }

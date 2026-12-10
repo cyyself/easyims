@@ -147,6 +147,11 @@ impl Net {
         self.listen(us);
     }
 
+    /// A port of ours that sec-agree protects: what reaches it from the P-CSCF must be ESP.
+    fn protected(&self, port: u16) -> bool {
+        self.sec.iter().any(|s| port == s.uc || port == s.us)
+    }
+
     fn listen(&mut self, port: u16) {
         let mut l = sock();
         if l.listen(port).is_ok() {
@@ -253,11 +258,16 @@ impl Net {
             let Some((n, inner)) = self.sec.iter_mut().rev().find_map(|s| s.at_uc.open(&d).or_else(|| s.at_us.open(&d))).map(|x| (x.0, x.1)) else { return };
             (next, d) = (n, inner);
         }
+        // once there are SAs, SIP from the P-CSCF in the clear is refused
+        let clear = src == self.pcscf && p.next != ip::ESP && !self.sec.is_empty();
         match next {
             ip::UDP => {
                 let q = ip::Packet { src, dst: self.me, next, payload: &d };
                 let Some((from, to, data)) = ip::parse_udp(&q) else { return };
                 let sip = src == self.pcscf && (p.next == ip::ESP || from == 5060 || to == 5060);
+                if sip && clear {
+                    return;
+                }
                 if sip {
                     self.sip.push_back((Origin { tcp: None, local: to, remote: from }, data.to_vec()));
                 } else {
@@ -265,6 +275,9 @@ impl Net {
                 }
             }
             ip::TCP => {
+                if clear && d.len() >= 4 && self.protected(u16::from_be_bytes([d[2], d[3]])) {
+                    return;
+                }
                 // smoltcp checks the TCP checksum
                 self.dev.rx.push_back(ip::build(src, self.me, ip::TCP, &d));
                 self.poll(now);
@@ -311,6 +324,8 @@ impl Net {
         for h in hs {
             let s = self.socks.get_mut::<tcp::Socket>(h);
             let (local, remote) = (s.local_endpoint().map_or(0, |e| e.port), s.remote_endpoint().map_or(0, |e| e.port));
+            // a connection in the clear carries no SIP once there are SAs
+            let clear = !self.sec.is_empty() && !self.sec.iter().any(|x| local == x.uc || local == x.us);
             let buf = self.conns.get_mut(&h).unwrap();
             while s.can_recv() {
                 let _ = s.recv(|b| {
@@ -318,9 +333,14 @@ impl Net {
                     (b.len(), ())
                 });
             }
+            let mut got = false;
             loop {
                 match take_message(buf) {
-                    Frame::Message(m) => self.sip.push_back((Origin { tcp: Some(h), local, remote }, m)),
+                    Frame::Message(_) if clear => {}
+                    Frame::Message(m) => {
+                        got = true;
+                        self.sip.push_back((Origin { tcp: Some(h), local, remote }, m));
+                    }
                     Frame::Ping => {}
                     Frame::Partial => break,
                     Frame::Bad => {
@@ -329,6 +349,10 @@ impl Net {
                         break;
                     }
                 }
+            }
+            // the P-CSCF closed its side: close ours once our answers are out
+            if s.state() == tcp::State::CloseWait && !got && s.send_queue() == 0 && !self.pending.contains_key(&h) {
+                s.close();
             }
             if !s.is_open() && Some(h) != listener {
                 self.socks.remove(h);
@@ -385,5 +409,58 @@ impl Device for Wire {
         // room for inner ESP inside the 1280 of the tunnel
         c.max_transmission_unit = 1200;
         c
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ME: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 1);
+    const PCSCF: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+
+    fn sa() -> SecAgree {
+        let server = "ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;prot=esp;mod=trans;spi-c=1001;spi-s=1002;port-c=5100;port-s=5101";
+        Offer::new().agree(server, &[1; 16], &[2; 16]).unwrap()
+    }
+
+    #[test]
+    fn clear_sip_refused_once_protected() {
+        let mut n = Net::new(ME, PCSCF, 0);
+        let clear = ip::udp((PCSCF, 5060), (ME, 5060), b"SIP/2.0 401 Unauthorized\r\n\r\n");
+        n.receive(0, clear.clone());
+        assert_eq!(n.sip.drain(..).count(), 1);
+        n.add_sec(sa());
+        n.receive(1, clear);
+        assert!(n.sip.is_empty());
+    }
+
+    /// Carries packets both ways until both are quiet.
+    fn pump(a: &mut Net, b: &mut Net, now: &mut u64) {
+        for _ in 0..50 {
+            *now += 10;
+            a.poll(*now);
+            b.poll(*now);
+            let (x, y): (Vec<_>, Vec<_>) = (a.out.drain(..).collect(), b.out.drain(..).collect());
+            if x.is_empty() && y.is_empty() {
+                return;
+            }
+            x.into_iter().for_each(|p| b.receive(*now, p));
+            y.into_iter().for_each(|p| a.receive(*now, p));
+        }
+    }
+
+    #[test]
+    fn closed_by_the_peer_closes_here() {
+        let mut now = 0;
+        let (mut a, mut b) = (Net::new(ME, PCSCF, now), Net::new(PCSCF, ME, now));
+        b.listen(5060);
+        a.send_request(now, b"OPTIONS sip:x SIP/2.0\r\nContent-Length: 0\r\n\r\n", true);
+        pump(&mut a, &mut b, &mut now);
+        assert_eq!((a.sip.len(), b.sip.len(), a.conns.len()), (0, 1, 1));
+        let h = b.sip[0].0.tcp.unwrap();
+        b.socks.get_mut::<tcp::Socket>(h).close();
+        pump(&mut a, &mut b, &mut now);
+        assert!(a.conns.is_empty());
     }
 }

@@ -75,7 +75,8 @@ pub struct Part {
     pub udhi: bool,
 }
 
-/// Splits a text into as few parts as it needs. `reference` ties the parts together.
+/// Splits a text into as few parts as it needs, or none if it needs more than 255.
+/// `reference` ties the parts together.
 pub fn encode(text: &str, reference: u8) -> Vec<Part> {
     if let Some(g) = to_gsm(text) {
         if g.len() <= 160 {
@@ -92,8 +93,11 @@ pub fn encode(text: &str, reference: u8) -> Vec<Part> {
             chunks.push(&g[i..end]);
             i = end;
         }
-        let n = chunks.len().min(255);
-        return chunks.iter().take(n).enumerate().map(|(k, c)| {
+        if chunks.len() > 255 {
+            return vec![];
+        }
+        let n = chunks.len();
+        return chunks.iter().enumerate().map(|(k, c)| {
             let udh = [5, 0, 3, reference, n as u8, k as u8 + 1];
             // 6 bytes of header are 48 bits; one fill bit makes 49, seven septets
             Part { dcs: 0, udl: (7 + c.len()) as u8, ud: [&udh[..], &pack(c, 1)].concat(), udhi: true }
@@ -114,8 +118,11 @@ pub fn encode(text: &str, reference: u8) -> Vec<Part> {
         chunks.push(&u[i..end]);
         i = end;
     }
-    let n = chunks.len().min(255);
-    chunks.iter().take(n).enumerate().map(|(k, c)| {
+    if chunks.len() > 255 {
+        return vec![];
+    }
+    let n = chunks.len();
+    chunks.iter().enumerate().map(|(k, c)| {
         let udh = [5, 0, 3, reference, n as u8, k as u8 + 1];
         let body: Vec<u8> = c.iter().flat_map(|x| x.to_be_bytes()).collect();
         Part { dcs: 8, udl: (6 + body.len()) as u8, ud: [&udh[..], &body].concat(), udhi: true }
@@ -285,6 +292,10 @@ mod tests {
             }
             assert_eq!(whole, text);
         }
+        // 255 parts at most: longer ones aren't cut short, they're refused
+        assert_eq!(encode(&"x".repeat(153 * 255), 1).len(), 255);
+        assert!(encode(&"x".repeat(153 * 255 + 1), 1).is_empty());
+        assert!(encode(&"汉".repeat(67 * 255 + 1), 1).is_empty());
     }
 
     #[test]

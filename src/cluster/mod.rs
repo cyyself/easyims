@@ -96,6 +96,19 @@ pub enum Msg {
     TextTaken(u64),
 }
 
+/// SIMs in one message at most. A SIM is about 250 bytes, so this is well under MAX_FRAME.
+const SIMS_PER_MSG: usize = 1000;
+
+impl Msg {
+    /// A message too big for one frame, in parts: SIMs, which merge part by part.
+    pub fn split(&self) -> Option<Vec<Msg>> {
+        match self {
+            Msg::Sims(r) if r.len() > SIMS_PER_MSG => Some(r.chunks(SIMS_PER_MSG).map(|c| Msg::Sims(c.to_vec())).collect()),
+            _ => None,
+        }
+    }
+}
+
 /// Key of a call in media packets: the first 8 bytes of SHA-256 of its Call-ID.
 pub fn call_key(call_id: &str) -> [u8; 8] {
     crate::base::crypto::sha256(call_id.as_bytes())[..8].try_into().unwrap()
@@ -361,6 +374,27 @@ mod tests {
             let mut buf = d.clone();
             let _ = unframe(&mut buf);
         }
+    }
+
+    #[test]
+    fn many_sims_fit() {
+        let rec = |i: usize| Record {
+            imsi: format!("{:015}", 1_010_000_000_000u64 + i as u64), number: format!("+1555{i:010}"), iccid: format!("{:020}", i),
+            ki: "0".repeat(32), opc: "0".repeat(32), updated: u64::MAX, removed: false, services: Default::default(),
+        };
+        let all: Vec<Record> = (0..2500).map(rec).collect();
+        let parts = Msg::Sims(all.clone()).split().unwrap();
+        assert_eq!(parts.len(), 3);
+        let (mut a, _) = link("a long shared secret").unwrap();
+        let mut back = vec![];
+        for p in &parts {
+            assert!(a.seal(p).unwrap().len() <= MAX_FRAME);
+            if let Msg::Sims(r) = p {
+                back.extend(r.iter().cloned());
+            }
+        }
+        assert_eq!(back, all);
+        assert!(Msg::Sims(all[..10].to_vec()).split().is_none());
     }
 
     #[test]

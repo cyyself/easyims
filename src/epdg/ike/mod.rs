@@ -270,13 +270,17 @@ impl Ike {
             .filter(|s| s.imsi == imsi && matches!(s.state, State::Up { .. })).map(|s| s.spi_r).collect();
         for id in ids {
             let mut sa = self.sas.remove(&id).unwrap();
-            if sa.request.is_some() {
-                sa.delete_next = true;
-                self.close(now, &mut sa, 30_000);
-            } else {
-                self.send_delete(now, &mut sa);
-            }
+            self.end(now, &mut sa);
             self.sas.insert(id, sa);
+        }
+    }
+
+    fn end(&mut self, now: Time, sa: &mut Sa) {
+        if sa.request.is_some() {
+            sa.delete_next = true;
+            self.close(now, sa, 30_000);
+        } else {
+            self.send_delete(now, sa);
         }
     }
 
@@ -355,6 +359,9 @@ impl Ike {
         let Some(spi) = data.get(..4).map(|s| u32::from_be_bytes(s.try_into().unwrap())) else { return };
         let Some(sa) = self.esp.get(&spi).and_then(|s| self.sas.get_mut(s)) else { return };
         let State::Up { prefix } = sa.state else { return };
+        if self.routes.get(&prefix_of(&prefix)) != Some(&sa.spi_r) {
+            return;
+        }
         let Some(c) = sa.children.iter_mut().find(|c| c.rx.spi == spi) else { return };
         let Some((next, packet, newest)) = c.rx.open(data) else { return };
         c.used = true;
@@ -668,15 +675,15 @@ impl Ike {
             log!("ike: ESP offers: {offers:?}");
             return self.refuse(now, sa, none(), N_NO_PROPOSAL, "no ESP algorithms in common");
         };
-        if tsi.is_empty() {
+        let (false, Some(tsr)) = (tsi.is_empty(), remote_ts(p)) else {
             return self.refuse(now, sa, none(), N_TS_UNACCEPTABLE, "it doesn't want IPv6");
-        }
+        };
         let (method, sig) = self.id.ike_auth(&Self::auth_octets(sa, true, &idr), sa.rfc7427);
         let mut r = none();
         r.add(P_IDR, idr.clone())
             .add(P_CERT, [&[4], &self.id.cert[..]].concat())
             .add(P_AUTH, [&[method, 0, 0, 0], &sig[..]].concat());
-        let wanted = Wanted { idi: idi.to_vec(), idr, esp, tsi, tsr: remote_ts(p), mobike: p.notification(N_MOBIKE).is_some() };
+        let wanted = Wanted { idi: idi.to_vec(), idr, esp, tsi, tsr, mobike: p.notification(N_MOBIKE).is_some() };
         let mut eap = Eap::new(&idi[4..]);
         let step = eap.start(auth);
         if let Some(imsi) = eap.imsi() {
@@ -748,6 +755,13 @@ impl Ike {
         // other APNs stay: phones have one for each. The route moves first, so that it doesn't
         // look as if the phone went away.
         let k = prefix_of(&prefix);
+        // a SIM replaced while connected: its address went to another IMSI, whose tunnel ends
+        if let Some(id) = self.routes.get(&k).copied().filter(|id| self.sas.get(id).is_some_and(|s| s.imsi != sa.imsi)) {
+            let mut s = self.sas.remove(&id).unwrap();
+            log!("ike: {} lost its address to {}", s.name(), sa.name());
+            self.end(now, &mut s);
+            self.sas.insert(id, s);
+        }
         self.routes.insert(k, sa.spi_r);
         let old: Vec<u64> = self.sas.values().filter(|s| s.imsi == sa.imsi && s.apn == sa.apn).map(|s| s.spi_r).collect();
         for id in old {
@@ -888,9 +902,10 @@ impl Ike {
             }
             let tsi = p.get(P_TSI).and_then(parse_ts).ok_or_else(bad)?;
             let ts = ts_for(&prefix, &tsi).ok_or((N_TS_UNACCEPTABLE, vec![]))?;
+            let tsr = remote_ts(p).ok_or((N_TS_UNACCEPTABLE, vec![]))?;
             let body = self.new_child(sa, &suite, secret.as_deref(), &nonces);
             r.add(P_SA, body).add(P_NONCE, nr);
-            r.add(P_TSI, build_ts(&ts)).add(P_TSR, build_ts(&remote_ts(p)));
+            r.add(P_TSI, build_ts(&ts)).add(P_TSR, build_ts(&tsr));
         }
         if let Some(k) = ke_reply {
             r.0.insert(2, (P_KE, k));
@@ -947,8 +962,9 @@ fn ts_for(prefix: &Ipv6Addr, proposed: &[Ts]) -> Option<Vec<Ts>> {
     Some(narrow(proposed, base, base | u64::MAX as u128)).filter(|t| !t.is_empty())
 }
 
-/// What the phone wants to reach: anything, as far as we're concerned.
-fn remote_ts(p: &Payloads) -> Vec<Ts> {
-    let ts = narrow(&p.get(P_TSR).and_then(parse_ts).unwrap_or_default(), 0, u128::MAX);
-    if ts.is_empty() { vec![Ts::ALL] } else { ts }
+/// What the phone wants to reach: anything, as far as we're concerned. None if it names no
+/// IPv6 selector: anything else would widen what it asked for.
+fn remote_ts(p: &Payloads) -> Option<Vec<Ts>> {
+    let Some(tsr) = p.get(P_TSR) else { return Some(vec![Ts::ALL]) };
+    Some(narrow(&parse_ts(tsr)?, 0, u128::MAX)).filter(|t| !t.is_empty())
 }

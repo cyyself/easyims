@@ -163,6 +163,8 @@ async function startSound() {
     sound = { stream, src, mic, silent, spk, ws };
     applyMute();
     soundError = "";
+    // the call may have ended while the microphone was coming
+    if (!wantSound()) stopSound();
   } catch (err) {
     soundError = err.name === "NotAllowedError" ? "allow the microphone for this page" : err.message;
   }
@@ -181,9 +183,14 @@ function stopSound() {
 }
 
 // sound while talking, and while our call rings at the other end (to hear it ring)
+function wantSound() {
+  const c = state && state.call;
+  return !!c && (c.state === "talking" || (!c.incoming && c.state === "ringing"));
+}
+
 function syncSound() {
   const c = state.call;
-  const want = !!c && (c.state === "talking" || (!c.incoming && c.state === "ringing"));
+  const want = wantSound();
   if (!want) {
     stopSound();
     soundError = "";
@@ -193,7 +200,7 @@ function syncSound() {
     muted = false;
     padOpen = false;
     $("call-typed").textContent = "";
-  } else if (!sound && !soundStarting && !soundError) {
+  } else if (want && !sound && !soundStarting && !soundError) {
     startSound();
   }
 }

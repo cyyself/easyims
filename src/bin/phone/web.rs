@@ -32,9 +32,14 @@ impl Request {
     }
 }
 
+/// The most a request may be, head and body.
+const MAX_REQUEST: u64 = 16384 + 65536;
+/// Connections served at once.
+const MAX_CONNS: usize = 32;
+
 /// Reads one request. None if it's not HTTP, or too big.
 pub fn read_request(s: &mut TcpStream) -> Option<Request> {
-    let mut r = BufReader::new(s.try_clone().ok()?);
+    let mut r = BufReader::new(s.try_clone().ok()?.take(MAX_REQUEST));
     let mut line = String::new();
     r.read_line(&mut line).ok()?;
     let mut w = line.split_whitespace();
@@ -87,9 +92,18 @@ fn error(s: &mut TcpStream, code: u16, why: &str) {
 }
 
 pub fn serve(listener: TcpListener, port: u16, token: String, shared: Shared) {
+    let busy = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for s in listener.incoming().flatten() {
-        let (token, shared) = (token.clone(), shared.clone());
-        std::thread::spawn(move || handle(s, port, &token, &shared));
+        use std::sync::atomic::Ordering::SeqCst;
+        if busy.fetch_add(1, SeqCst) >= MAX_CONNS {
+            busy.fetch_sub(1, SeqCst);
+            continue;
+        }
+        let (token, shared, busy) = (token.clone(), shared.clone(), busy.clone());
+        std::thread::spawn(move || {
+            handle(s, port, &token, &shared);
+            busy.fetch_sub(1, SeqCst);
+        });
     }
 }
 

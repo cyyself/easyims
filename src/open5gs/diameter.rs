@@ -318,10 +318,11 @@ impl Peer {
         Some(rx)
     }
 
-    /// Sends a request and waits for its answer, not for long.
+    /// Sends a request and waits for its answer, not for long: everything else on the server
+    /// waits too.
     pub fn request(&self, app: u32, code: u32, more: &[u8]) -> Option<Message> {
         let session = self.new_session();
-        self.send(app, code, &session, more)?.recv_timeout(Duration::from_secs(2)).ok()
+        self.send(app, code, &session, more)?.recv_timeout(Duration::from_secs(1)).ok()
     }
 }
 

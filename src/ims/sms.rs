@@ -396,8 +396,9 @@ impl Ims {
         Ok(())
     }
 
-    fn send_sms(&mut self, now: Time, imsi: &str, body: Vec<u8>, answers: Option<&str>, owner: Owner) {
-        let Some(r) = self.regs.get(imsi) else { return };
+    /// Whether it went: false if there's no room for another transaction.
+    fn send_sms(&mut self, now: Time, imsi: &str, body: Vec<u8>, answers: Option<&str>, owner: Owner) -> bool {
+        let Some(r) = self.regs.get(imsi) else { return false };
         let me = format!("<sip:+{CENTRE}@{};user=phone>", self.domain);
         let mut m = Msg::request("MESSAGE", &r.contact);
         m.add("Max-Forwards", "70").add("From", format!("{me};tag={}", token(6)));
@@ -410,7 +411,7 @@ impl Ims {
         }
         m.add("Content-Type", CONTENT_TYPE);
         m.body = body;
-        self.send(now, imsi, m, owner);
+        self.send(now, imsi, m, owner).is_some()
     }
 
     /// The SIP answer to a message we delivered.
@@ -484,7 +485,10 @@ impl Ims {
             let tpdu = unhex(&m.tpdu).unwrap_or_default();
             let centre = [&[0x91], &bcd(CENTRE)[..]].concat();
             let body = [&[1, reference, centre.len() as u8], &centre[..], &[0, tpdu.len() as u8], &tpdu].concat();
-            self.send_sms(now, &imsi, body, None, Owner::Sms(m.id));
+            // nothing would answer or time out, and the queue for this phone would be stuck
+            if !self.send_sms(now, &imsi, body, None, Owner::Sms(m.id)) {
+                self.sms.retry(now, m.id);
+            }
         }
     }
 }

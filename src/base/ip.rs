@@ -158,9 +158,15 @@ impl Reassembler {
             }
         };
         let x = &mut self.partial[i];
-        if !more {
-            x.total = Some(start + data.len());
+        let end = start + data.len();
+        // RFC 5722: overlaps drop the whole packet, which also bounds what it holds
+        let overlap = x.parts.range(..end).next_back().is_some_and(|(o, d)| o + d.len() > start && (*o, d.len()) != (start, data.len()));
+        let total = if more { x.total } else { Some(end) };
+        if overlap || total.is_some_and(|t| t != x.total.unwrap_or(t) || x.parts.iter().any(|(o, d)| o + d.len() > t) || end > t) {
+            self.partial.remove(i);
+            return None;
         }
+        x.total = total;
         x.parts.insert(start, data);
         let mut all = vec![];
         for (o, d) in &x.parts {
@@ -193,6 +199,28 @@ mod tests {
         let mut r = Reassembler::default();
         let out: Vec<_> = f.into_iter().filter_map(|p| r.receive(0, p)).collect();
         assert_eq!(out, [whole]);
+        assert!(r.partial.is_empty());
+    }
+
+    #[test]
+    fn overlapping_fragments() {
+        let (a, b) = ("fd00::1".parse().unwrap(), "fd00::2".parse().unwrap());
+        let frag = |off: u16, more: bool, len: usize| {
+            let mut f = vec![17, 0];
+            f.extend((off | more as u16).to_be_bytes());
+            f.extend([1, 2, 3, 4]);
+            f.extend(vec![0; len]);
+            build(a, b, FRAGMENT, &f)
+        };
+        let mut r = Reassembler::default();
+        assert!(r.receive(0, frag(0, true, 64)).is_none());
+        assert!(r.receive(0, frag(0, true, 64)).is_none()); // a duplicate is fine
+        assert_eq!(r.partial[0].parts.len(), 1);
+        assert!(r.receive(0, frag(8, true, 64)).is_none());
+        assert!(r.partial.is_empty());
+        // a last fragment that ends before what came already
+        assert!(r.receive(0, frag(64, true, 64)).is_none());
+        assert!(r.receive(0, frag(0, false, 16)).is_none());
         assert!(r.partial.is_empty());
     }
 }

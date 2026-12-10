@@ -6,9 +6,33 @@ use crate::cluster::{frame, unframe, Msg, Session, Settings};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Connections still proving themselves, at most; and how long they have, in all.
+const MAX_PENDING: usize = 16;
+const HANDSHAKE: Duration = Duration::from_secs(10);
+/// Hellos and proofs are small.
+const MAX_HANDSHAKE_FRAME: usize = 1024;
+
+/// Counts a connection as pending until dropped or done.
+struct Pending(Option<Arc<AtomicUsize>>);
+
+impl Pending {
+    fn done(&mut self) {
+        if let Some(n) = self.0.take() {
+            n.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.done();
+    }
+}
 
 /// What the links tell the server.
 pub enum Event {
@@ -32,10 +56,20 @@ pub struct Links {
     udp: Arc<UdpSocket>,
 }
 
-fn read_frame(s: &mut TcpStream, buf: &mut Vec<u8>) -> Result<Vec<u8>, String> {
+/// Reads a frame. Before the link is open, a small one, by `deadline`.
+fn read_frame(s: &mut TcpStream, buf: &mut Vec<u8>, deadline: Option<Instant>) -> Result<Vec<u8>, String> {
     loop {
+        if deadline.is_some() && buf.len() >= 4 && u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize > MAX_HANDSHAKE_FRAME {
+            return Err("a frame too big".into());
+        }
         if let Some(f) = unframe(buf).map_err(|_| "a frame too big")? {
             return Ok(f);
+        }
+        if let Some(d) = deadline {
+            let left = d.saturating_duration_since(Instant::now());
+            if left.is_zero() || s.set_read_timeout(Some(left)).is_err() {
+                return Err("too slow to say hello".into());
+            }
         }
         let mut chunk = [0u8; 16384];
         let n = s.read(&mut chunk).map_err(|e| e.to_string())?;
@@ -54,9 +88,14 @@ impl Links {
         let links = Links { cfg: Arc::new(cfg), open: Default::default(), udp: Arc::new(udp) };
         let (l, t) = (links.clone(), tx.clone());
         std::thread::spawn(move || {
+            let pending = Arc::new(AtomicUsize::new(0));
             for s in listener.incoming().flatten() {
-                let (l, t) = (l.clone(), t.clone());
-                std::thread::spawn(move || l.run(s, None, &t));
+                if pending.fetch_add(1, Ordering::Relaxed) >= MAX_PENDING {
+                    pending.fetch_sub(1, Ordering::Relaxed);
+                    continue; // dropped: too many strangers at once
+                }
+                let (l, t, p) = (l.clone(), t.clone(), Pending(Some(pending.clone())));
+                std::thread::spawn(move || l.run(s, None, &t, p));
             }
         });
         for p in links.cfg.peers.iter().filter(|p| links.cfg.name < p.name) {
@@ -65,7 +104,7 @@ impl Links {
                 if !l.open.lock().unwrap().contains_key(&p.name) {
                     let addr = p.address.to_socket_addrs().ok().and_then(|mut a| a.next());
                     if let Some(s) = addr.and_then(|a| TcpStream::connect_timeout(&a, Duration::from_secs(5)).ok()) {
-                        l.run(s, Some(&p.name), &t);
+                        l.run(s, Some(&p.name), &t, Pending(None));
                     }
                 }
                 std::thread::sleep(Duration::from_secs(3));
@@ -78,7 +117,8 @@ impl Links {
     }
 
     /// One link, from hello to its end.
-    fn run(&self, mut s: TcpStream, expect: Option<&str>, tx: &SyncSender<Event>) {
+    fn run(&self, mut s: TcpStream, expect: Option<&str>, tx: &SyncSender<Event>, mut pending: Pending) {
+        let deadline = Instant::now() + HANDSHAKE;
         let _ = s.set_nodelay(true);
         let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
         let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
@@ -92,7 +132,7 @@ impl Links {
         let mut buf = vec![];
         let mut name: Option<(String, u64)> = None;
         let why = loop {
-            let f = match read_frame(&mut s, &mut buf) {
+            let f = match read_frame(&mut s, &mut buf, name.is_none().then_some(deadline)) {
                 Ok(f) => f,
                 Err(e) => break e,
             };
@@ -114,6 +154,7 @@ impl Links {
                     let _ = old.stream.shutdown(std::net::Shutdown::Both);
                 }
                 let _ = s.set_read_timeout(Some(Duration::from_secs(180)));
+                pending.done();
                 crate::log!("cluster: linked with {n}");
                 let _ = tx.send(Event::Up(n.clone()));
                 name = Some((n, id));
@@ -158,6 +199,9 @@ impl Links {
 
     /// Sends a message to one server, or all.
     pub fn send(&self, to: Option<&str>, m: &Msg) {
+        if let Some(parts) = m.split() {
+            return parts.iter().for_each(|p| self.send(to, p));
+        }
         let open = self.open.lock().unwrap();
         for (name, l) in open.iter().filter(|(n, _)| to.is_none_or(|t| t == *n)) {
             let f = l.session.lock().unwrap().seal(m);
