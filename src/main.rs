@@ -14,6 +14,10 @@ const HELP: &str = "easyims - Wi-Fi Calling for your own test SIMs
   easyims sim set NUMBER vowifi=on|off volte=on|off wifi=on|off
                               what a SIM may do: Wi-Fi Calling, VoLTE (with
                               Open5GS), Wi-Fi login over RADIUS. All on at first
+  easyims sim replace NUMBER  give a number a new SIM: new random IMSI, ICCID,
+                              Ki and OPc. The number and its settings stay
+  easyims sim edit NUMBER     change a SIM's IMSI, ICCID, Ki or OPc: asks for
+                              each, and Enter keeps it
   easyims sim remove NUMBER   remove a SIM
   easyims sim esim NUMBER TEMPLATE OUT [--isim] [--iccid ICCID]
                               write an eSIM profile package (.der) for an
@@ -28,8 +32,8 @@ const HELP: &str = "easyims - Wi-Fi Calling for your own test SIMs
                               calls and texts (never what a text says)
 
   -c FILE                     settings (default: easyims.toml, if it exists)
-  --json                      sim commands print JSON (add, show and import
-                              print the keys too)
+  --json                      sim commands print JSON (add, show, import,
+                              replace and edit print the keys too)
 
 Not for emergency calls. It can't reach real phone numbers.";
 
@@ -113,12 +117,6 @@ fn run(args: &[&str], file: &Path, named: bool, json: bool, isim: bool, iccid: O
         ["remove", n] => store.remove(n),
         ["esim", n, template, out] => esim(&cfg, &mut store, n, Path::new(template), Path::new(out), json, isim, iccid),
         ["import", n, imsi] => {
-            // not arguments: those show up in shell history and process lists
-            let ask = |what: &str| {
-                eprint!("{what}: ");
-                let mut s = String::new();
-                std::io::stdin().read_line(&mut s).map(|_| s.trim().to_string()).map_err(|e| e.to_string())
-            };
             let (ki, opc) = (ask("Ki")?, ask("OPc")?);
             store.import(plmn, n, imsi, &ki, &opc)?;
             if json {
@@ -126,11 +124,34 @@ fn run(args: &[&str], file: &Path, named: bool, json: bool, isim: bool, iccid: O
             }
             Ok(())
         }
+        ["replace", n] => {
+            store.replace(plmn, n)?;
+            show(&mut store, plmn, n, json)
+        }
+        ["edit", n] => {
+            let s = store.sims().iter().find(|s| s.number == n).ok_or(format!("no SIM has the number {n}"))?.clone();
+            let or = |new: String, old: &str| if new.is_empty() { old.to_string() } else { new };
+            let imsi = or(ask(&format!("IMSI [{}]", s.imsi))?, &s.imsi);
+            let iccid = or(ask(&if s.iccid.is_empty() { "ICCID [none]".into() } else { format!("ICCID [{}]", s.iccid) })?, &s.iccid);
+            // keys are never echoed back, not even the old ones
+            let keep = if s.ki.is_empty() { "" } else { " [Enter keeps it]" };
+            let ki = or(ask(&format!("Ki{keep}"))?, &s.ki);
+            let opc = or(ask(&format!("OPc{keep}"))?, &s.opc);
+            store.edit(n, &imsi, (!iccid.is_empty()).then_some(&iccid[..]), &ki, &opc)?;
+            show(&mut store, plmn, n, json)
+        }
         _ => {
             println!("{HELP}");
             Ok(())
         }
     }
+}
+
+/// Asks for a key on stdin. Not arguments: those show up in shell history and process lists.
+fn ask(what: &str) -> Result<String, String> {
+    eprint!("{what}: ");
+    let mut s = String::new();
+    std::io::stdin().read_line(&mut s).map(|_| s.trim().to_string()).map_err(|e| e.to_string())
 }
 
 fn esim(cfg: &Config, store: &mut Store, number: &str, template: &Path, out: &Path, json: bool, isim: bool, given: Option<&str>) -> Result<(), String> {
@@ -145,10 +166,7 @@ fn esim(cfg: &Config, store: &mut Store, number: &str, template: &Path, out: &Pa
     }
     // a SIM imported without one gets an ICCID made of its IMSI
     let iccid = if let Some(g) = given {
-        let ok = matches!(g.len(), 19 | 20) && g.starts_with("89") && g.bytes().all(|b| b.is_ascii_digit());
-        if !ok || easyims::sim::store::luhn(&g[..g.len() - 1]) != g.chars().last().unwrap() {
-            return Err("--iccid: 89, then 17 or 18 digits, then a Luhn check digit".into());
-        }
+        easyims::sim::store::check_iccid(g).map_err(|e| format!("--iccid: {e}"))?;
         g.to_string()
     } else if s.iccid.is_empty() {
         let body = format!("89{}", s.imsi);

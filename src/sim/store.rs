@@ -234,6 +234,15 @@ fn digits(n: usize) -> String {
     s
 }
 
+/// An ICCID as eSIMs have it: 89, 17 or 18 digits, then a Luhn check digit.
+pub fn check_iccid(iccid: &str) -> Result<(), String> {
+    let ok = matches!(iccid.len(), 19 | 20) && iccid.starts_with("89") && iccid.bytes().all(|b| b.is_ascii_digit());
+    if !ok || luhn(&iccid[..iccid.len() - 1]) != iccid.chars().last().unwrap() {
+        return Err("the ICCID must be 89, then 17 or 18 digits, then a Luhn check digit".into());
+    }
+    Ok(())
+}
+
 pub fn luhn(s: &str) -> char {
     let sum: u32 = s.bytes().rev().enumerate().map(|(i, b)| {
         let d = (b - b'0') as u32 * if i % 2 == 0 { 2 } else { 1 };
@@ -425,22 +434,34 @@ impl Store {
         if self.sims.iter().any(|s| s.number == number) {
             return Err(format!("{number} already exists"));
         }
-        let (mcc, mnc) = plmn;
-        let body = format!("89{mcc}{mnc}");
-        // 20 digits with the check digit, as most eSIMs have: some tools check 19 wrongly
-        let body = format!("{body}{}", digits(19 - body.len()));
+        let (imsi, iccid, ki, opc) = self.fresh(plmn);
         let sim = Sim {
             number: number.into(),
-            imsi: format!("{mcc}{mnc}{}", digits(15 - mcc.len() - mnc.len())),
-            iccid: format!("{body}{}", luhn(&body)),
-            ki: hex(&random::<16>()),
-            opc: hex(&random::<16>()),
+            imsi,
+            iccid,
+            ki,
+            opc,
             index: self.free_index().ok_or("too many SIMs")?,
             updated: unix_ms(),
             services: Services::default(),
         };
         self.sims.push(sim.clone());
         Ok(sim)
+    }
+
+    /// A new IMSI, ICCID, Ki and OPc, all random. The IMSI is one no SIM here has.
+    fn fresh(&self, plmn: (&str, &str)) -> (String, String, String, String) {
+        let (mcc, mnc) = plmn;
+        let imsi = loop {
+            let imsi = format!("{mcc}{mnc}{}", digits(15 - mcc.len() - mnc.len()));
+            if !self.sims.iter().any(|s| s.imsi == imsi) && !self.removed.contains_key(&imsi) {
+                break imsi;
+            }
+        };
+        let body = format!("89{mcc}{mnc}");
+        // 20 digits with the check digit, as most eSIMs have: some tools check 19 wrongly
+        let body = format!("{body}{}", digits(19 - body.len()));
+        (imsi, format!("{body}{}", luhn(&body)), hex(&random::<16>()), hex(&random::<16>()))
     }
 
     /// Adds a SIM that already exists elsewhere.
@@ -463,6 +484,50 @@ impl Store {
         (s.imsi, s.ki, s.opc, s.iccid) = (imsi.into(), ki.into(), opc.into(), String::new());
         self.removed.remove(imsi);
         Ok(())
+    }
+
+    /// Puts a new SIM behind a number, with a random IMSI, ICCID, Ki and OPc, as `add` makes
+    /// them. The number and its services stay; the old IMSI is removed.
+    pub fn replace(&mut self, plmn: (&str, &str), number: &str) -> Result<Sim, String> {
+        self.sims(); // fresh() looks at the current SIMs; edit() checks the IMSI again
+        let (imsi, iccid, ki, opc) = self.fresh(plmn);
+        self.edit(number, &imsi, Some(&iccid), &ki, &opc)
+    }
+
+    /// Changes a number's IMSI, ICCID, Ki and OPc; its number and services stay. A new IMSI
+    /// counts as a new SIM: the old one is removed, and other servers learn that too. Without an
+    /// ICCID the old one stays if the IMSI does, and is cleared if not. The SQN stays if the IMSI
+    /// does.
+    pub fn edit(&mut self, number: &str, imsi: &str, iccid: Option<&str>, ki: &str, opc: &str) -> Result<Sim, String> {
+        if imsi.len() != 15 || !imsi.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("the IMSI must be 15 digits".into());
+        }
+        if [ki, opc].iter().any(|k| unhex(k).map(|k| k.len()) != Some(16)) {
+            return Err("Ki and OPc must be 32 hex digits".into());
+        }
+        if let Some(c) = iccid {
+            check_iccid(c)?;
+        }
+        self.change(|st| {
+            if st.sims.iter().any(|s| s.imsi == imsi && s.number != number) {
+                return Err("another number has that IMSI".into());
+            }
+            let s = st.sims.iter_mut().find(|s| s.number == number).ok_or(format!("no SIM has the number {number}"))?;
+            let old = std::mem::replace(&mut s.imsi, imsi.into());
+            let moved = old != imsi;
+            if let Some(c) = iccid {
+                s.iccid = c.into();
+            } else if moved {
+                s.iccid.clear();
+            }
+            (s.ki, s.opc, s.updated) = (ki.to_lowercase(), opc.to_lowercase(), unix_ms());
+            let sim = s.clone();
+            if moved {
+                st.removed.insert(old, sim.updated);
+                st.removed.remove(imsi);
+            }
+            Ok(sim)
+        })
     }
 
     /// Below 8192: the bits above pick the /64 of other APNs (see Config::addr_for).
@@ -614,6 +679,38 @@ mod tests {
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(luhn("7992739871"), '3');
+    }
+
+    /// A number gets another SIM: the old IMSI is gone, the number and its settings stay.
+    #[test]
+    fn replaces_and_edits() {
+        let dir = std::env::temp_dir().join(format!("easyims-replace-{}", hex(&random::<4>())));
+        let mut s = Store::open(&dir).unwrap();
+        let old = s.add(("001", "01"), "1001").unwrap();
+        let other = s.add(("001", "01"), "1002").unwrap();
+        s.set_services("1001", &["volte=off"]).unwrap();
+        let (ki, opc) = ("000102030405060708090A0B0C0D0E0F", "f0e0d0c0b0a090807060504030201000");
+        assert!(s.edit("1001", &other.imsi, None, ki, opc).is_err());
+        assert!(s.edit("1001", "001010000000001", Some("8900000000000000001"), ki, opc).is_err());
+        assert!(s.edit("1003", "001010000000001", None, ki, opc).is_err());
+        let iccid = "89001010000000000018";
+        check_iccid(iccid).unwrap();
+        let new = s.edit("1001", "001010000000001", Some(iccid), ki, opc).unwrap();
+        assert_eq!((new.number.as_str(), new.iccid.as_str(), new.ki.as_str()), ("1001", iccid, "000102030405060708090a0b0c0d0e0f"));
+        assert_eq!((new.index, new.services.volte), (old.index, false));
+        assert!(s.vector(&old.imsi).is_none() && s.vector(&new.imsi).is_some());
+        assert!(s.export().iter().any(|r| r.imsi == old.imsi && r.removed));
+        // the same IMSI with new keys keeps its ICCID and SQN
+        let sqn = s.sqn(&new.imsi);
+        let again = s.edit("1001", &new.imsi, None, opc, ki).unwrap();
+        assert_eq!((again.iccid.as_str(), again.ki.as_str()), (iccid, "f0e0d0c0b0a090807060504030201000"));
+        assert_eq!(Store::open(&dir).unwrap().sqn(&new.imsi), sqn);
+        // replace: all four new and random
+        let r = s.replace(("001", "01"), "1001").unwrap();
+        assert!(r.imsi != new.imsi && r.iccid != iccid && r.ki != again.ki && r.opc != again.opc);
+        assert!(r.imsi.starts_with("00101") && r.iccid.len() == 20 && r.index == old.index && !r.services.volte);
+        assert!(s.vector(&new.imsi).is_none() && s.vector(&r.imsi).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// SQN is a column of sims, and no change to the SIMs loses it.

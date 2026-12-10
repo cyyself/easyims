@@ -141,6 +141,8 @@ Check from another computer with `dig epdg.epc.mnc001.mcc001.pub.3gppnetwork.org
 
 - `easyims sim list` lists them, `sim show 1001` shows one with its keys, `sim remove 1001` removes one.
 - `easyims sim import 1001 IMSI` adds a SIM you already have, and asks for its Ki and OPc.
+- `easyims sim replace 1001` gives 1001 a new SIM: a new random IMSI, ICCID, Ki and OPc. The number and its settings stay; make a new eSIM from what it prints.
+- `easyims sim edit 1001` changes 1001's IMSI, ICCID, Ki or OPc, for example to match a SIM you already have. It asks for each; press Enter to keep one.
 - `easyims sim set 1001 volte=off wifi=off` turns a SIM's Wi-Fi Calling, VoLTE (with Open5GS) or Wi-Fi login (over RADIUS) off or on. All are on at first.
 - Add `--json` for scripts.
 
