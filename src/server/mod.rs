@@ -1,6 +1,7 @@
 //! Real sockets and a real clock around `Core`.
 
 pub mod core;
+mod pktinfo;
 
 use crate::epdg::cert::Identity;
 use crate::config::Config;
@@ -63,6 +64,27 @@ fn dual_stack(port: u16) -> std::io::Result<UdpSocket> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(s)
+}
+
+/// Passes on what phones send. On `::`, with the address they sent to, to answer from.
+fn listen_phones(s: &UdpSocket, tx: &SyncSender<In>, sock: usize, natt: bool) -> Result<(), String> {
+    let (s, tx) = (s.try_clone().map_err(|e| e.to_string())?, tx.clone());
+    let pktinfo = pktinfo::enable(&s);
+    std::thread::spawn(move || {
+        let mut buf = vec![0; 65536];
+        loop {
+            let got = match pktinfo {
+                true => pktinfo::recv(&s, &mut buf),
+                false => s.recv_from(&mut buf).map(|(n, peer)| (n, peer, None)),
+            };
+            match got {
+                // under overload, packets are dropped here
+                Ok((n, peer, local)) => drop(tx.try_send(In::Phone(Path { sock, natt, peer, local }, buf[..n].to_vec()))),
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    });
+    Ok(())
 }
 
 /// Passes on what a socket receives.
@@ -162,7 +184,7 @@ pub fn serve(cfg: Config) -> Result<(), String> {
     for (sock, ip) in cfg.listen.iter().enumerate() {
         let pair = [bind(*ip, cfg.ports[0])?, bind(*ip, cfg.ports[1])?];
         for (i, s) in pair.iter().enumerate() {
-            listen(s, &tx, move |peer, d| In::Phone(Path { sock, natt: i == 1, peer }, d))?;
+            listen_phones(s, &tx, sock, i == 1)?;
         }
         socks.push(pair);
     }
@@ -261,7 +283,12 @@ pub fn serve(cfg: Config) -> Result<(), String> {
         }
         // nothing to do about a failed send: UDP may lose packets anyway
         while let Some(d) = core.take_output() {
-            let _ = socks[d.path.sock][d.path.natt as usize].send_to(&d.data, d.path.peer);
+            let s = &socks[d.path.sock][d.path.natt as usize];
+            // from the address the phone sent to; if that's gone, from any
+            let sent = d.path.local.is_some_and(|l| pktinfo::send(s, &d.data, d.path.peer, l).is_ok());
+            if !sent {
+                let _ = s.send_to(&d.data, d.path.peer);
+            }
         }
         while let (Some(p), Some(g)) = (core.take_gtp(), &gtp) {
             let _ = match p {

@@ -24,6 +24,9 @@ pub struct Path {
     /// UDP port 4500 rather than 500.
     pub natt: bool,
     pub peer: SocketAddr,
+    /// The address the phone sent to, and its interface, when we listen on `::`: answers must
+    /// come from it, or the phone ignores them. (IPv4 as ::ffff:a.b.c.d.)
+    pub local: Option<(std::net::Ipv6Addr, u32)>,
 }
 
 pub struct Datagram {

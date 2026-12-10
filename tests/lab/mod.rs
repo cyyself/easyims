@@ -64,7 +64,7 @@ impl Lab {
     /// Sends a datagram from a phone and collects the answers to it.
     pub fn send(&mut self, addr: SocketAddr, natt: bool, data: Vec<u8>) -> Vec<(bool, Vec<u8>)> {
         self.trace.push((true, natt, data.clone()));
-        self.core.receive(self.now, Path { sock: 0, natt, peer: addr }, &data);
+        self.core.receive(self.now, Path { sock: 0, natt, peer: addr, local: None }, &data);
         self.drain(addr)
     }
 

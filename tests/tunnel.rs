@@ -294,7 +294,7 @@ fn garbage_is_harmless() {
             1 => { let n = (r[1] as usize * 256 + r[2] as usize) % d.len(); d[n] = r[3] }
             _ => d = rnd(r[1] as usize),
         }
-        lab.core.receive(lab.now, easyims::epdg::ike::Path { sock: 0, natt, peer: phone_addr(3) }, &d);
+        lab.core.receive(lab.now, easyims::epdg::ike::Path { sock: 0, natt, peer: phone_addr(3), local: None }, &d);
         while lab.core.take_output().is_some() {}
         if i % 10 == 0 { lab.advance(1000); while lab.core.take_output().is_some() {} }
         if i % 500 == 0 {
