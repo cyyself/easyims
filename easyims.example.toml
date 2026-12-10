@@ -3,7 +3,7 @@
 # data_dir = "easyims-data"        # SIM keys, certificate, undelivered SMS
 # mcc = "001"
 # mnc = "01"
-# listen = ["0.0.0.0"]             # addresses to listen on; [] leaves phones to strongSwan
+# listen = ["::"]                  # addresses to listen on (:: is IPv6 and IPv4); [] leaves phones to strongSwan
 # ports = [500, 4500]              # change only behind a router that forwards 500 and 4500
 # prefix = "fd00:ea51:1e55::"      # addresses inside the tunnels, a /48
 # log_sip = false                  # log SIP: includes phone numbers and messages

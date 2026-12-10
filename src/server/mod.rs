@@ -24,7 +24,8 @@ enum In {
 }
 
 fn bind(ip: IpAddr, port: u16) -> Result<UdpSocket, String> {
-    UdpSocket::bind((ip, port)).map_err(|e| {
+    let s = if ip == IpAddr::from(std::net::Ipv6Addr::UNSPECIFIED) { dual_stack(port) } else { UdpSocket::bind((ip, port)) };
+    s.map_err(|e| {
         let hint = match e.kind() {
             std::io::ErrorKind::PermissionDenied => "\nLow ports need root, or on Linux: sudo setcap cap_net_bind_service=+ep easyims",
             std::io::ErrorKind::AddrInUse if port == 500 || port == 4500 => "\nAnother IPsec program, such as strongSwan, is running.",
@@ -32,6 +33,36 @@ fn bind(ip: IpAddr, port: u16) -> Result<UdpSocket, String> {
         };
         format!("can't listen on {ip} UDP port {port}: {e}{hint}")
     })
+}
+
+/// `::` for IPv6 and IPv4 alike, whatever the system's default (Linux's bindv6only). Without
+/// IPv6, 0.0.0.0.
+fn dual_stack(port: u16) -> std::io::Result<UdpSocket> {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) };
+    if fd < 0 {
+        let e = std::io::Error::last_os_error();
+        return if e.raw_os_error() == Some(libc::EAFNOSUPPORT) { UdpSocket::bind(("0.0.0.0", port)) } else { Err(e) };
+    }
+    // owned from here: closed on any error
+    let s = unsafe { UdpSocket::from_raw_fd(fd) };
+    let off: libc::c_int = 0;
+    let r = unsafe { libc::setsockopt(fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, &off as *const _ as *const libc::c_void, std::mem::size_of_val(&off) as libc::socklen_t) };
+    if r != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut a: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+    a.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+    a.sin6_port = port.to_be();
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    {
+        a.sin6_len = std::mem::size_of_val(&a) as u8;
+    }
+    let r = unsafe { libc::bind(fd, &a as *const _ as *const libc::sockaddr, std::mem::size_of_val(&a) as libc::socklen_t) };
+    if r != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(s)
 }
 
 /// Passes on what a socket receives.
@@ -258,5 +289,26 @@ pub fn serve(cfg: Config) -> Result<(), String> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `::` hears IPv4 as well, and answers it.
+    #[test]
+    fn dual_stack_hears_ipv4() {
+        let s = dual_stack(0).unwrap();
+        let port = s.local_addr().unwrap().port();
+        let c = UdpSocket::bind("127.0.0.1:0").unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        c.send_to(b"hi", ("127.0.0.1", port)).unwrap();
+        let mut buf = [0; 8];
+        let (n, peer) = s.recv_from(&mut buf).unwrap();
+        assert_eq!((&buf[..n], peer.ip().to_canonical()), (&b"hi"[..], IpAddr::from([127, 0, 0, 1])));
+        s.send_to(b"ok", peer).unwrap();
+        assert_eq!(c.recv(&mut buf).unwrap(), 2);
     }
 }

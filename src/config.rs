@@ -54,7 +54,7 @@ impl Default for Config {
             data_dir: "easyims-data".into(),
             mcc: "001".into(),
             mnc: "01".into(),
-            listen: vec![[0, 0, 0, 0].into()],
+            listen: vec![std::net::Ipv6Addr::UNSPECIFIED.into()],
             ports: [500, 4500],
             prefix: "fd00:ea51:1e55::".parse().unwrap(),
             log_sip: false,
