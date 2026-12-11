@@ -341,7 +341,14 @@ fn only_known_phones_on_the_interface() {
 fn connected(lab: &mut Lab, p: &mut Phone) -> bool {
     let m = p.request("OPTIONS", "sip:x", "<sip:x>") + "Content-Length: 0\r\n\r\n";
     p.send_sip(lab, &m, &[]);
-    p.pump(lab);
+    // over TCP, what was lost while it wasn't connected is sent again first
+    for _ in 0..20 {
+        p.pump(lab);
+        if !p.got.is_empty() {
+            break;
+        }
+        lab.advance(500);
+    }
     !std::mem::take(&mut p.got).is_empty()
 }
 

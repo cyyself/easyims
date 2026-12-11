@@ -14,6 +14,15 @@ fn pair(styles: [Style; 2]) -> (Lab, Phone, Phone) {
     (lab, a, b)
 }
 
+/// As `pair`, with phones free to keep SIP on UDP (sip_transport = "any").
+fn pair_any(styles: [Style; 2]) -> (Lab, Phone, Phone) {
+    let (mut lab, sims) = Lab::with(&["1001", "1002"], |c| c.sip_transport = easyims::config::SipTransport::Any);
+    let [sa, sb] = styles;
+    let a = Phone::ready(&mut lab, &sims[0], 1, "1001", sa);
+    let b = Phone::ready(&mut lab, &sims[1], 2, "1002", sb);
+    (lab, a, b)
+}
+
 fn udp() -> Style {
     Style::default()
 }
@@ -84,7 +93,8 @@ fn calls_that_cannot_work() {
 #[test]
 fn busy() {
     for tcp in [false, true] {
-        let (mut lab, mut a, mut b) = pair([udp(), Style { tcp, ..udp() }]);
+        // repeated answers are for UDP
+        let (mut lab, mut a, mut b) = pair_any([udp(), Style { tcp, ..udp() }]);
         let body = sdp(a.me(), 5000, "");
         let d = invite(&mut lab, &mut a, "tel:1002", &body);
         assert_eq!(a.next(&mut lab).code(), 100);
@@ -206,7 +216,8 @@ fn rings_for_long_and_says_so() {
 
 #[test]
 fn lost_messages() {
-    let (mut lab, mut a, mut b) = pair([udp(), udp()]);
+    // UDP's: TCP loses nothing
+    let (mut lab, mut a, mut b) = pair_any([udp(), udp()]);
     let body = sdp(a.me(), 5000, "");
     b.lose = 1;
     invite(&mut lab, &mut a, "tel:1002", &body);
@@ -514,4 +525,18 @@ fn no_update_when_the_sound_is_on() {
     assert!(a.quiet(&mut lab) && b.quiet(&mut lab));
     da.send(&mut lab, &mut a, "BYE", "", &[]);
     assert_eq!(b.next(&mut lab).get("CSeq"), "4 BYE", "as the phone numbered it");
+}
+
+/// By default, everything in a call goes over TCP: the phones are asked to (Record-Route), and we
+/// send to them over TCP whatever they registered with.
+#[test]
+fn calls_go_over_tcp() {
+    let (mut lab, mut a, mut b) = pair([udp(), udp()]);
+    assert!(a.style.tcp && b.style.tcp, "after registering, as Service-Route says");
+    let body = sdp(a.me(), 5000, "");
+    invite(&mut lab, &mut a, "tel:1002", &body);
+    assert_eq!(a.next(&mut lab).code(), 100);
+    let inv = b.next(&mut lab);
+    assert!(inv.tcp, "sent over TCP");
+    assert!(inv.all("Record-Route").iter().all(|r| r.contains(";transport=tcp;lr")), "{:?}", inv.all("Record-Route"));
 }

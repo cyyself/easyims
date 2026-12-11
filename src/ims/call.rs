@@ -295,7 +295,7 @@ impl Ims {
         let sides = [side(imsi, self.peer_of(imsi)), side(&callee, self.peer_of(&callee))];
         self.calls.insert(call_id.clone(), Call { sides, streams: vec![], offers: [None, None], before: None, answered: false, answered_at: None, seen: now, sent: [None, None], shift: [0, 0], checked: false });
         let contact = self.regs.get(&callee).map(|r| r.contact.clone());
-        let hop = |i: &str| self.regs.get(i).map(|r| format!("<sip:[{}]:{};lr>", self.addr, if r.sec.is_some() { PS } else { SIP }));
+        let hop = |i: &str| self.regs.get(i).map(|r| format!("<sip:[{}]:{}{};lr>", self.addr, if r.sec.is_some() { PS } else { SIP }, self.transport_param()));
         let (ours, theirs) = (hop(imsi), hop(&callee));
         let Some(mut m) = self.pass_on(now, &call_id, 0, req, false) else {
             self.drop_call(now, &call_id, "can't agree on media");

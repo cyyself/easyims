@@ -80,9 +80,12 @@ fn protection_cannot_be_skipped() {
 
 #[test]
 fn registration_event() {
-    for tcp in [false, true] {
-        let (mut lab, sims) = Lab::new(&["1001"]);
-        let mut p = Phone::ready(&mut lab, &sims[0], 1, "1001", Style { tcp, ..Style::default() });
+    // by default phones are asked to use TCP, and we send over TCP; UDP only if they may keep it
+    for (tcp, any) in [(true, false), (false, true), (true, true)] {
+        let (mut lab, sims) = Lab::with(&["1001"], |c| if any { c.sip_transport = easyims::config::SipTransport::Any });
+        let mut p = Phone::ready(&mut lab, &sims[0], 1, "1001", Style { tcp: tcp && any, ..Style::default() });
+        // phones are asked to use TCP from now on
+        assert_eq!(p.service_route.contains(";transport=tcp;lr"), !any, "{}", p.service_route);
         let uri = format!("sip:1001@{DOMAIN}");
         let m = p.request("SUBSCRIBE", &uri, &format!("<{uri}>")) + &format!("Event: reg\r\nExpires: 600000\r\nContact: {}\r\nAccept: application/reginfo+xml\r\nContent-Length: 0\r\n\r\n", p.contact());
         p.send_sip(&mut lab, &m, &[]);

@@ -55,6 +55,7 @@ impl Core {
             ims.capture(c);
         }
         ims.lte = cfg.open5gs.is_some();
+        ims.tcp_only = cfg.sip_transport == crate::config::SipTransport::Tcp;
         Core {
             ike: Ike::new(id, Network { dns: a, pcscf: a }),
             ims,

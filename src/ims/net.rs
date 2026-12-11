@@ -146,10 +146,24 @@ impl Device for Queue {
     fn capabilities(&self) -> DeviceCapabilities {
         let mut c = DeviceCapabilities::default();
         c.medium = Medium::Ip;
-        c.max_transmission_unit = 1200; // room for the inner ESP
+        // smoltcp announces this less 60 bytes as its MSS, and sends no bigger segments
+        c.max_transmission_unit = MSS + 40 + 20;
         c
     }
 }
+
+/// The most ESP adds to a packet with the algorithms we agree to (TS 33.203): SPI and sequence
+/// number 8, AES-CBC's IV 16, padding up to 15, pad length and next header 2, HMAC-SHA-1-96 or
+/// HMAC-MD5-96 12.
+const ESP_MAX: usize = 8 + 16 + 15 + 2 + 12;
+
+/// The MSS we announce for SIP over TCP: a full segment from a phone, with TCP timestamps (12)
+/// and its ESP, fits in ip::MTU. Routers can't clamp it for us: the TCP header is inside ESP.
+/// A phone may not allow for the ESP itself; with a bigger MSS it would split its TCP packets
+/// into IP fragments too. It's fixed when the connection starts and holds after a move from
+/// Wi-Fi to LTE.
+pub const MSS: usize = ip::MTU - 40 - 20 - ESP_MAX - 12;
+const _: () = assert!(MSS + 40 + 20 + 12 + ESP_MAX <= ip::MTU);
 
 pub struct Net {
     server: Ipv6Addr,
@@ -623,6 +637,28 @@ mod tests {
 
     fn too_bigs(n: &mut Net) -> usize {
         n.out.drain(..).filter(|p| ip::parse(p).is_some_and(|p| p.next == ip::ICMP6 && p.payload[0] == 2)).count()
+    }
+
+    /// The MSS we announce for SIP over TCP: a phone's full segment, with timestamps and the
+    /// worst ESP we agree to, fits in 1280 bytes; so do ours.
+    #[test]
+    fn small_mss() {
+        assert_eq!(MSS, 1155);
+        let server: Ipv6Addr = "fd00:ea51:1e55::1".parse().unwrap();
+        let phone: Ipv6Addr = "fd00:ea51:1e55:1::5".parse().unwrap();
+        let mut n = Net::new(server);
+        n.poll(0);
+        // a SYN with MSS 1440, as a phone on a 1500-byte link would send
+        let mut syn = vec![0x9c, 0x40, 0x13, 0xc4, 0, 0, 0, 1, 0, 0, 0, 0, 0x60, 0x02, 0xff, 0xff, 0, 0, 0, 0, 2, 4, 0x05, 0xa0];
+        let c = ip::checksum(phone, server, ip::TCP, &syn);
+        syn[16..18].copy_from_slice(&c.to_be_bytes());
+        n.receive(10, ip::build(phone, server, ip::TCP, &syn));
+        n.poll(20);
+        let out: Vec<_> = n.out.drain(..).collect();
+        let reply = out.iter().filter_map(|p| ip::parse(p)).find(|p| p.next == ip::TCP && p.payload[13] == 0x12).expect("a SYN-ACK");
+        let options = &reply.payload[20..(reply.payload[12] >> 4) as usize * 4];
+        let mss = options.windows(4).find(|o| o[..2] == [2, 4]).map(|o| u16::from_be_bytes([o[2], o[3]])).expect("an MSS option");
+        assert_eq!(mss as usize, MSS);
     }
 
     /// Too much at once from a phone: it's still taken, and the phone is told, once a second.

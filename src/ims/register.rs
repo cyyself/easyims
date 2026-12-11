@@ -225,7 +225,7 @@ impl Ims {
         self.announce(now, imsi);
         self.sms.wake(now, number);
         let ids = self.identities(imsi, number).iter().map(|i| format!("<{i}>")).collect::<Vec<_>>().join(", ");
-        let route = format!("<sip:orig@[{}]:{};lr>", self.addr, if flow.sec.is_some() { PS } else { SIP });
+        let route = format!("<sip:orig@[{}]:{}{};lr>", self.addr, if flow.sec.is_some() { PS } else { SIP }, self.transport_param());
         self.reply_with(now, key, 200, "OK", |r| {
             r.add("Contact", contact).add("Service-Route", route).add("P-Associated-URI", ids);
         });

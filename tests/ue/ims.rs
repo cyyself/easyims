@@ -575,6 +575,10 @@ impl Phone {
                 if r.code() == 200 {
                     self.associated = r.get("P-Associated-URI").into();
                     self.service_route = r.get("Service-Route").into();
+                    // as phones do: the route says how to reach the network from now on
+                    if self.service_route.contains(";transport=tcp") {
+                        self.style.tcp = true;
+                    }
                 }
                 return r;
             }

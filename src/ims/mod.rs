@@ -99,6 +99,8 @@ pub struct Ims {
     log_sip: bool,
     /// Phones also arrive over LTE, where we can't see whether they're connected.
     pub lte: bool,
+    /// Phones are to send SIP over TCP, and we send to them over TCP (sip_transport = "tcp").
+    pub tcp_only: bool,
     /// Capacity that calls need.
     pub qos: std::collections::VecDeque<crate::open5gs::Qos>,
     pub net: Net,
@@ -161,6 +163,7 @@ impl Ims {
             addr,
             log_sip,
             lte: false,
+            tcp_only: false,
             qos: Default::default(),
             net: Net::new(addr),
             regs: HashMap::new(),
@@ -217,6 +220,11 @@ impl Ims {
         if let Some(imsi) = self.tunnels.remove(&prefix_of(&prefix)) {
             self.db.log(&imsi, number, "disconnected", "", &format!("{prefix}/64"));
         }
+    }
+
+    /// For our URIs that phones route by (Service-Route, Record-Route).
+    fn transport_param(&self) -> &'static str {
+        if self.tcp_only { ";transport=tcp" } else { "" }
     }
 
     fn trace(&self, what: &str, peer: Ipv6Addr, data: &[u8]) {
@@ -382,7 +390,7 @@ impl Ims {
             return self.send_peer(now, imsi, msg, owner);
         }
         let r = self.regs.get(imsi)?;
-        let (peer, port, tcp, sec) = (r.peer, r.port, r.tcp, r.sec);
+        let (peer, port, tcp, sec) = (r.peer, r.port, r.tcp || self.tcp_only, r.sec);
         let mut conn = None;
         if tcp {
             conn = self.net.find_conn(port, peer, sec);

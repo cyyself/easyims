@@ -25,6 +25,8 @@ pub struct Config {
     pub prefix: Ipv6Addr,
     /// Log every SIP message (they include phone numbers and SMS contents).
     pub log_sip: bool,
+    /// How phones send SIP to us once registered.
+    pub sip_transport: SipTransport,
     /// Copies of what phones send and get, for Wireshark. They hold calls and texts.
     pub capture: Option<Capture>,
     /// Work with Open5GS instead of alone.
@@ -33,6 +35,19 @@ pub struct Config {
     pub radius: Option<crate::radius::Settings>,
     /// Work with other easyims servers as equals.
     pub cluster: Option<crate::cluster::Settings>,
+}
+
+/// SIP over TCP keeps every packet small: big messages over UDP get split into IP fragments,
+/// and after a move from Wi-Fi to LTE a phone may keep sending fragments too big for LTE.
+#[derive(Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SipTransport {
+    /// Phones are asked to use TCP (in Service-Route and Record-Route), and we send to them
+    /// over TCP.
+    #[default]
+    Tcp,
+    /// Whatever the phone chooses.
+    Any,
 }
 
 /// The [capture] section.
@@ -58,6 +73,7 @@ impl Default for Config {
             ports: [500, 4500],
             prefix: "fd00:ea51:1e55::".parse().unwrap(),
             log_sip: false,
+            sip_transport: SipTransport::Tcp,
             capture: None,
             open5gs: None,
             radius: None,

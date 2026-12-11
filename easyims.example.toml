@@ -7,8 +7,13 @@
 # ports = [500, 4500]              # change only behind a router that forwards 500 and 4500
 # prefix = "fd00:ea51:1e55::"      # addresses inside the tunnels, a /48
 # log_sip = false                  # log SIP: includes phone numbers and messages
+# sip_transport = "tcp"            # "tcp": phones are asked to send SIP over TCP, and we send to
+#                                  # them over TCP; big messages over UDP get split into IP
+#                                  # fragments, which may not survive a move from Wi-Fi to LTE.
+#                                  # "any": whatever each phone chooses
 
-# Uncomment to work with Open5GS: see docs/open5gs.md
+# Uncomment to work with Open5GS: see docs/open5gs.md. Also set mtu: 1450 in Open5GS's smf.yaml,
+# or iPhones lose IMS on LTE (their modem drops their 1448-byte SIP fragments at 1400).
 # [open5gs]
 # local = "127.0.0.30"             # our address towards Open5GS
 # pcscf = "fd00:ea51:1e55::1"      # our address for phones
