@@ -127,6 +127,12 @@ After restarting the server, turn airplane mode on and off on each phone.
 
 ## More
 
+### Related Projects
+
+- [Easy ePDG DNS](https://github.com/cyyself/easyepdg-dns)
+- [esp32-euicc](https://github.com/cyyself/esp32-euicc)
+- [freersp](https://github.com/cyyself/freersp)
+
 ### Your own DNS
 
 Instead of Easy ePDG DNS, your Wi-Fi network's DNS server can answer the ePDG's name, which the server prints when it starts (`epdg.epc.mnc001.mcc001.pub.3gppnetwork.org` for MCC 001, MNC 01), with your computer's address:
