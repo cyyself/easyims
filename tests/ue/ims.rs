@@ -345,6 +345,9 @@ impl Phone {
     /// An IPv6 packet for us.
     fn packet(&mut self, lab: &mut Lab, p: Vec<u8>) {
         assert!(p.len() <= 1280, "an inner packet of {} bytes", p.len());
+        if p[6] == 58 && p.get(40) == Some(&134) {
+            return; // a Router Advertisement: only the MTU, which we keep to anyway
+        }
         assert_eq!(u16::from_be_bytes([p[4], p[5]]) as usize, p.len() - 40);
         assert_eq!(p[8..24], self.t.pcscf().octets());
         assert_eq!(p[24..40], self.t.address.octets());

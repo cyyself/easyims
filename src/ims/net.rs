@@ -168,7 +168,12 @@ pub struct Net {
     pub out: VecDeque<Vec<u8>>,
     /// When capturing: (the phone, a packet as it would be without inner IPsec).
     pub tap: Option<VecDeque<(Ipv6Addr, Vec<u8>)>>,
+    /// When each phone (by /64) was last sent a Packet Too Big.
+    too_big: HashMap<[u8; 8], Time>,
 }
+
+/// At most one Packet Too Big a second for each phone: they can't be used for a flood.
+const TOO_BIG_EVERY: Time = 1000;
 
 fn at(now: Time) -> Instant {
     Instant::from_millis(now as i64)
@@ -207,6 +212,7 @@ impl Net {
             events: VecDeque::new(),
             out: VecDeque::new(),
             tap: None,
+            too_big: HashMap::new(),
         }
     }
 
@@ -268,6 +274,12 @@ impl Net {
 
     /// An IPv6 packet from a phone. Its source has been checked.
     pub fn receive(&mut self, now: Time, packet: Vec<u8>) {
+        let to_us = packet.get(24..40) == Some(&self.server.octets()[..]);
+        if to_us && packet.len() > ip::MTU {
+            self.too_big(now, &packet, ip::packet_too_big);
+        } else if to_us && ip::lost_first_fragment(&packet).is_some_and(|k| !self.reassembler.has_any(k)) {
+            self.too_big(now, &packet, ip::too_big_reply);
+        }
         let Some(packet) = self.reassembler.receive(now, packet) else { return };
         let Some(p) = ip::parse(&packet) else { return };
         if p.dst != self.server {
@@ -303,6 +315,25 @@ impl Net {
             }
             _ => self.transport(now, &packet, None),
         }
+    }
+
+    /// Tells a phone that sent more than ip::MTU at once to send less. The packet is still
+    /// handled: this is for the next ones, which may have to cross a smaller link (LTE). Also
+    /// when only the last fragment of a packet came: the others were too big for the way.
+    fn too_big(&mut self, now: Time, packet: &[u8], reply: fn(&[u8]) -> Option<Vec<u8>>) {
+        let phone: [u8; 8] = packet[8..16].try_into().unwrap();
+        if self.too_big.get(&phone).is_some_and(|t| now < t + TOO_BIG_EVERY) {
+            return;
+        }
+        let Some(r) = reply(packet) else { return };
+        if self.too_big.len() >= 4096 {
+            self.too_big.retain(|_, t| now < *t + TOO_BIG_EVERY);
+        }
+        self.too_big.insert(phone, now);
+        if let Some(t) = &mut self.tap {
+            t.push_back((ip::parse(&r).unwrap().dst, r.clone()));
+        }
+        self.out.push_back(r);
     }
 
     fn transport(&mut self, now: Time, packet: &[u8], sec: Option<SetId>) {
@@ -584,4 +615,88 @@ pub fn take_message(b: &mut Vec<u8>) -> Frame {
         return Frame::Partial;
     }
     Frame::Message(b.drain(..total).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn too_bigs(n: &mut Net) -> usize {
+        n.out.drain(..).filter(|p| ip::parse(p).is_some_and(|p| p.next == ip::ICMP6 && p.payload[0] == 2)).count()
+    }
+
+    /// Too much at once from a phone: it's still taken, and the phone is told, once a second.
+    #[test]
+    fn packet_too_big_now_and_then() {
+        let server: Ipv6Addr = "fd00:ea51:1e55::1".parse().unwrap();
+        let (a, b): (Ipv6Addr, Ipv6Addr) = ("fd00:ea51:1e55:1::5".parse().unwrap(), "fd00:ea51:1e55:2::5".parse().unwrap());
+        let mut n = Net::new(server);
+        let big = |from| ip::udp((from, 5060), (server, 5060), &[b'x'; 1400]);
+        n.receive(0, big(a));
+        let out: Vec<_> = n.out.drain(..).collect();
+        assert_eq!(out.len(), 1);
+        let p = ip::parse(&out[0]).unwrap();
+        assert_eq!((p.src, p.dst, p.payload[0]), (server, a, 2));
+        n.receive(500, big(a));
+        n.receive(600, ip::udp((a, 5060), (server, 5060), b"small"));
+        assert_eq!(too_bigs(&mut n), 0, "not again so soon");
+        n.receive(600, big(b));
+        assert_eq!(too_bigs(&mut n), 1, "another phone");
+        n.receive(1000, big(a));
+        assert_eq!(too_bigs(&mut n), 1);
+        // only for what's sent to us
+        n.receive(5000, ip::udp((a, 5060), (b, 5060), &[0; 1400]));
+        assert_eq!(too_bigs(&mut n), 0);
+    }
+
+    /// On LTE every fragment but the last of a packet sized for 1500 bytes is lost: the phone is
+    /// told when the last comes alone, quoting that. Not when an earlier one came: then they fit,
+    /// and the rest were lost for some other reason.
+    #[test]
+    fn packet_too_big_for_a_lost_first_fragment() {
+        let server: Ipv6Addr = "fd00:ea51:1e55::1".parse().unwrap();
+        let phone: Ipv6Addr = "2406:840:f993:201::5".parse().unwrap();
+        // as the phone splits 2000 bytes for a 1450-byte link: 1400 + the rest
+        let whole = ip::udp((phone, 5060), (server, 5060), &[b'x'; 1980]);
+        let p = ip::parse(&whole).unwrap();
+        let piece = |off: usize, data: &[u8], more: bool| {
+            let mut f = vec![p.next, 0];
+            f.extend(((off as u16) | more as u16).to_be_bytes());
+            f.extend([9, 9, 9, 9]);
+            f.extend(data);
+            ip::build(phone, server, ip::FRAGMENT, &f)
+        };
+        let (head, tail) = (piece(0, &p.payload[..1400], true), piece(1400, &p.payload[1400..], false));
+        let mut n = Net::new(server);
+        n.receive(0, tail.clone());
+        let out: Vec<_> = n.out.drain(..).collect();
+        assert_eq!(out.len(), 1);
+        let r = ip::parse(&out[0]).unwrap();
+        assert_eq!((r.src, r.dst, r.payload[0]), (server, phone, 2));
+        assert_eq!(r.payload[4..8], (ip::MTU as u32).to_be_bytes());
+        assert_eq!(&r.payload[8..], &tail[..], "all of what came");
+        // the first came first: nothing more to say about it
+        let mut n = Net::new(server);
+        n.receive(0, head);
+        n.out.clear();
+        n.receive(10, tail);
+        assert_eq!(too_bigs(&mut n), 0);
+        // nor for a small packet's pieces
+        let mut n = Net::new(server);
+        n.receive(0, piece(1000, &[0; 100], false));
+        assert_eq!(too_bigs(&mut n), 0);
+        // three pieces that fit (1232 each): the first lost, the others come
+        let mut n = Net::new(server);
+        n.receive(0, piece(1232, &[0; 1232], true));
+        n.receive(1, piece(2464, &[0; 100], false));
+        assert_eq!(too_bigs(&mut n), 0, "a far offset alone says nothing");
+        // three pieces of 1400: only the last comes
+        let mut n = Net::new(server);
+        n.receive(0, piece(2800, &[0; 100], false));
+        assert_eq!(too_bigs(&mut n), 1);
+        // a middle piece alone isn't the last: wait for it
+        let mut n = Net::new(server);
+        n.receive(0, piece(1400, &[0; 1000], true));
+        assert_eq!(too_bigs(&mut n), 0);
+    }
 }

@@ -43,6 +43,9 @@ pub enum Event {
     Down { imsi: String, prefix: Ipv6Addr },
     /// An IPv6 packet from the phone's own /64.
     Packet { imsi: String, data: Vec<u8> },
+    /// A Router Solicitation from a link-local or unspecified address, as phones send them:
+    /// it isn't from the phone's /64, so it's answered here and goes no further.
+    Solicit { prefix: Ipv6Addr, from: Ipv6Addr },
 }
 
 /// What a phone is told about the network inside the tunnel.
@@ -251,7 +254,13 @@ impl Ike {
     /// Sends an IPv6 packet to the phone that owns its destination.
     pub fn send(&mut self, packet: &[u8]) {
         let Some(dst) = packet.get(24..32) else { return };
-        let Some(sa) = self.routes.get(dst).and_then(|s| self.sas.get_mut(s)) else { return };
+        self.send_via(&dst.to_vec(), packet);
+    }
+
+    /// Sends an IPv6 packet into the tunnel of the phone with this /64, whatever its
+    /// destination: for link-local and multicast packets.
+    pub fn send_via(&mut self, prefix: &[u8], packet: &[u8]) {
+        let Some(sa) = self.routes.get(prefix).and_then(|s| self.sas.get_mut(s)) else { return };
         let path = sa.path;
         // after a rekey, the phone shows it's ready by using the new SA
         let i = sa.children.iter().rposition(|c| c.used).unwrap_or(0);
@@ -375,6 +384,11 @@ impl Ike {
         // only IPv6, and only from the phone's own /64
         if next == 41 && packet.len() >= 40 && packet[0] >> 4 == 6 && packet[8..16] == prefix_of(&prefix) {
             self.events.push_back(Event::Packet { imsi: sa.imsi.clone(), data: packet });
+        } else if crate::base::ip::is_router_solicitation(&packet) {
+            let from = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).unwrap());
+            if from.is_unspecified() || from.is_unicast_link_local() {
+                self.events.push_back(Event::Solicit { prefix, from });
+            }
         }
     }
 

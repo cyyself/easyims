@@ -91,8 +91,82 @@ pub fn echo_reply(p: &Packet) -> Option<Vec<u8>> {
     Some(build(p.dst, p.src, ICMP6, &r))
 }
 
-/// Largest packet to put in a tunnel: every IPv6 link carries this much.
+/// Largest packet to put in a tunnel: every IPv6 link carries this much. Phones are told to
+/// keep to it too (Packet Too Big, Router Advertisements): a phone that moves from Wi-Fi to LTE
+/// may otherwise keep a size that only fitted Wi-Fi.
 pub const MTU: usize = 1280;
+
+/// The ICMPv6 Packet Too Big (RFC 4443) for a packet larger than MTU, from the address it was
+/// sent to. None for packets that must not get one: ICMPv6 errors, and from no or a multicast
+/// address.
+pub fn packet_too_big(packet: &[u8]) -> Option<Vec<u8>> {
+    if packet.len() <= MTU {
+        return None;
+    }
+    too_big_reply(packet)
+}
+
+/// The last fragment of a packet whose others may all have been too big for the way: on LTE,
+/// every fragment but the last of a packet sized for 1500 bytes is lost, and the last is all we
+/// get to quote. Only if its offset leaves room for fragments bigger than MTU before it; the
+/// caller checks that none of them came (see Reassembler::has_any).
+pub fn lost_first_fragment(packet: &[u8]) -> Option<(Ipv6Addr, [u8; 4])> {
+    let p = parse(packet)?;
+    let f = p.payload;
+    if p.next != FRAGMENT || f.len() <= 8 {
+        return None;
+    }
+    let off = u16::from_be_bytes([f[2], f[3]]);
+    let (start, more) = ((off & !7) as usize, off & 1 == 1);
+    (!more && 48 + start > MTU).then(|| (p.src, f[4..8].try_into().unwrap()))
+}
+
+/// A Packet Too Big for any packet, however small: see lost_first_fragment.
+pub fn too_big_reply(packet: &[u8]) -> Option<Vec<u8>> {
+    let p = parse(packet)?;
+    if p.src.is_unspecified() || p.src.is_multicast() || p.dst.is_multicast() {
+        return None;
+    }
+    let error = |next: u8, icmp: &[u8]| next == ICMP6 && icmp.first().is_some_and(|t| *t < 128);
+    let first = p.next == FRAGMENT && p.payload.get(2..4).is_some_and(|o| u16::from_be_bytes([o[0], o[1]]) & !7 == 0);
+    if error(p.next, p.payload) || (first && error(p.payload[0], p.payload.get(8..).unwrap_or(&[]))) {
+        return None;
+    }
+    let mut icmp = vec![2, 0, 0, 0];
+    icmp.extend((MTU as u32).to_be_bytes());
+    // as much of it as fits
+    icmp.extend(&packet[..packet.len().min(MTU - 48)]);
+    let c = checksum(p.dst, p.src, ICMP6, &icmp);
+    icmp[2..4].copy_from_slice(&c.to_be_bytes());
+    Some(build(p.dst, p.src, ICMP6, &icmp))
+}
+
+/// Where Router Advertisements come from inside a tunnel: a link-local address that no
+/// Open5GS UPF uses, so that ours never stand in for its.
+pub const ROUTER: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0xea51, 0x1e55);
+
+/// Whether this is a Router Solicitation (RFC 4861 6.1.1).
+pub fn is_router_solicitation(packet: &[u8]) -> bool {
+    parse(packet).is_some_and(|p| {
+        p.next == ICMP6 && packet[7] == 255 && p.payload.len() >= 8 && p.payload[..2] == [133, 0]
+            && checksum(p.src, p.dst, ICMP6, p.payload) == 0
+    })
+}
+
+/// A Router Advertisement that only sets the MTU. Router Lifetime 0: we're not a default router,
+/// so the phone's routes stay as they are (it routes by its traffic selectors). No prefix
+/// either: the phone's address came over IKEv2, and a prefix would add an on-link route.
+pub fn router_advertisement(dst: Ipv6Addr) -> Vec<u8> {
+    // hop limit, flags, router lifetime, reachable time, retransmit timer: all "unspecified"
+    let mut icmp = vec![134, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    icmp.extend([5, 1, 0, 0]);
+    icmp.extend((MTU as u32).to_be_bytes());
+    let c = checksum(ROUTER, dst, ICMP6, &icmp);
+    icmp[2..4].copy_from_slice(&c.to_be_bytes());
+    let mut p = build(ROUTER, dst, ICMP6, &icmp);
+    p[7] = 255; // so the phone knows it's from its own link
+    p
+}
 
 /// Splits a packet that's larger than the MTU.
 pub fn fragment(packet: Vec<u8>) -> Vec<Vec<u8>> {
@@ -129,6 +203,11 @@ struct Partial {
 }
 
 impl Reassembler {
+    /// Whether any fragment of this packet has come.
+    pub fn has_any(&self, (src, id): (Ipv6Addr, [u8; 4])) -> bool {
+        self.partial.iter().any(|x| x.key == (src, id) && !x.parts.is_empty())
+    }
+
     /// Takes a packet. Returns a whole one, when there is one.
     pub fn receive(&mut self, now: u64, packet: Vec<u8>) -> Option<Vec<u8>> {
         let p = parse(&packet)?;
@@ -200,6 +279,50 @@ mod tests {
         let out: Vec<_> = f.into_iter().filter_map(|p| r.receive(0, p)).collect();
         assert_eq!(out, [whole]);
         assert!(r.partial.is_empty());
+    }
+
+    #[test]
+    fn too_big() {
+        let (a, b): (Ipv6Addr, Ipv6Addr) = ("fd00::2".parse().unwrap(), "fd00::1".parse().unwrap());
+        let big = udp((a, 5060), (b, 5060), &[7; 2000]);
+        let r = packet_too_big(&big).unwrap();
+        let q = parse(&r).unwrap();
+        assert_eq!((q.src, q.dst, q.next, r.len()), (b, a, ICMP6, MTU));
+        assert_eq!((q.payload[0], &q.payload[4..8]), (2, &(MTU as u32).to_be_bytes()[..]));
+        assert_eq!(&q.payload[8..], &big[..MTU - 48]);
+        assert_eq!(checksum(q.src, q.dst, ICMP6, q.payload), 0);
+        // each fragment of it, too
+        let parts = fragment(big.clone());
+        assert!(parts.iter().all(|f| f.len() <= MTU && packet_too_big(f).is_none()));
+        let mut f = parts[0].clone();
+        f.extend([0; 100]);
+        let len = (f.len() - 40) as u16;
+        f[4..6].copy_from_slice(&len.to_be_bytes());
+        assert!(packet_too_big(&f).is_some());
+        // never for an error, nor for small packets
+        assert!(packet_too_big(&udp((a, 1), (b, 2), &[0; 100])).is_none());
+        assert!(packet_too_big(&r.iter().copied().chain([0; 100]).collect::<Vec<_>>()).is_none());
+    }
+
+    #[test]
+    fn router_advertisement_sets_only_the_mtu() {
+        let phone: Ipv6Addr = "fd00:ea51:1e55:1::5".parse().unwrap();
+        let r = router_advertisement(phone);
+        let p = parse(&r).unwrap();
+        assert_eq!((p.src, p.dst, p.next, r[7]), (ROUTER, phone, ICMP6, 255));
+        assert!(p.src.is_unicast_link_local());
+        assert_eq!(checksum(p.src, p.dst, ICMP6, p.payload), 0);
+        assert_eq!(&p.payload[..2], &[134, 0]);
+        assert_eq!(&p.payload[6..8], &[0, 0], "router lifetime");
+        // one option, the MTU
+        assert_eq!(&p.payload[16..], &[[5, 1, 0, 0], (MTU as u32).to_be_bytes()].concat()[..]);
+        let mut rs = vec![133, 0, 0, 0, 0, 0, 0, 0];
+        let c = checksum(phone, "ff02::2".parse().unwrap(), ICMP6, &rs);
+        rs[2..4].copy_from_slice(&c.to_be_bytes());
+        let mut rs = build(phone, "ff02::2".parse().unwrap(), ICMP6, &rs);
+        assert!(!is_router_solicitation(&rs), "hop limit 64");
+        rs[7] = 255;
+        assert!(is_router_solicitation(&rs) && !is_router_solicitation(&r));
     }
 
     #[test]

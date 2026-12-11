@@ -33,8 +33,10 @@ fn ping(lab: &mut Lab, t: &mut Tunnel, n: u8) -> bool {
     let (src, dst) = (t.address, t.pcscf());
     let m = t.wrap(&ping_packet(src, dst));
     let got = lab.send(phone_addr(n), true, m);
-    let Some((true, d)) = got.first() else { return false };
-    let p = t.unwrap(d).unwrap();
+    // the first packet from an address is also answered with the MTU
+    let mut got = got.into_iter().filter(|(natt, d)| !*natt || t.unwrap(d).is_none_or(|p| p.get(40) != Some(&134)));
+    let Some((true, d)) = got.next() else { return false };
+    let p = t.unwrap(&d).unwrap();
     assert_eq!(p[8..24], dst.octets());
     assert_eq!(p[24..40], src.octets());
     assert_eq!(p[40], 129);
@@ -191,10 +193,12 @@ fn moving_between_networks() {
 #[test]
 fn lost_packets() {
     let (mut lab, sims) = Lab::new(&["1001"]);
-    // every request arrives twice; both times it must get the same answer
+    // every request arrives twice; both times it must get the same answer (the Router
+    // Advertisement in ESP comes once, when the tunnel comes up)
+    let ike = |got: Vec<(bool, Vec<u8>)>| got.into_iter().filter(|(natt, d)| !natt || d[..4] == [0; 4]).collect::<Vec<_>>();
     let t = Tunnel::connect(sims[0].clone(), Options::default(), &mut |natt, d| {
-        let first = lab.send(phone_addr(1), natt, d.clone());
-        let again = lab.send(phone_addr(1), natt, d);
+        let first = ike(lab.send(phone_addr(1), natt, d.clone()));
+        let again = ike(lab.send(phone_addr(1), natt, d));
         assert_eq!(first, again);
         again
     });
@@ -391,4 +395,91 @@ fn wifi_calling_off() {
     std::thread::sleep(std::time::Duration::from_millis(5));
     easyims::sim::store::Store::open(&lab.dir).unwrap().set_services("1001", &["vowifi=on"]).unwrap();
     assert!(connect(&mut lab, &sims[0], Options::default(), 1).is_ok());
+}
+
+fn icmp_packet(src: Ipv6Addr, dst: Ipv6Addr, hops: u8, mut icmp: Vec<u8>) -> Vec<u8> {
+    let c = sum(src, dst, &icmp);
+    icmp[2..4].copy_from_slice(&c.to_be_bytes());
+    let mut p = vec![0x60, 0, 0, 0];
+    p.extend((icmp.len() as u16).to_be_bytes());
+    p.extend([58, hops]);
+    p.extend(src.octets());
+    p.extend(dst.octets());
+    p.extend(icmp);
+    p
+}
+
+/// A phone that asks is told the tunnel's MTU, and nothing that would change its routes.
+#[test]
+fn router_advertisement_on_solicitation() {
+    let (mut lab, sims) = Lab::new(&["1001"]);
+    // one comes as soon as the tunnel is up
+    let mut esp = vec![];
+    let mut t = Tunnel::connect(sims[0].clone(), Options::default(), &mut |natt, d| {
+        let got = lab.send(phone_addr(1), natt, d);
+        esp.extend(got.iter().filter(|(natt, d)| *natt && d[..4] != [0; 4]).map(|(_, d)| d.clone()));
+        got
+    }).unwrap();
+    assert_eq!(esp.len(), 1);
+    let first = t.unwrap(&esp[0]).unwrap();
+    assert_eq!(first[24..40], "ff02::1".parse::<Ipv6Addr>().unwrap().octets(), "to all nodes: the phone picks its own address");
+    assert_eq!(first[56..], [5, 1, 0, 0, 0, 0, 5, 0]);
+    let rs = icmp_packet(t.address, "ff02::2".parse().unwrap(), 255, vec![133, 0, 0, 0, 0, 0, 0, 0]);
+    let m = t.wrap(&rs);
+    let got = lab.send(phone_addr(1), true, m);
+    assert_eq!(got.len(), 1);
+    let ra = t.unwrap(&got[0].1).unwrap();
+    // asking again is answered again
+    let m = t.wrap(&rs);
+    assert_eq!(lab.send(phone_addr(1), true, m).len(), 1);
+    assert_eq!((ra[6], ra[7], ra[40]), (58, 255, 134));
+    assert_eq!(ra[8..10], [0xfe, 0x80], "from a link-local address");
+    assert_eq!(ra[24..40], t.address.octets());
+    assert_eq!(ra[46..48], [0, 0], "router lifetime");
+    assert_eq!(ra[56..], [5, 1, 0, 0, 0, 0, 5, 0], "only an MTU option: 1280");
+    // as phones really ask: from a link-local address, or from none yet
+    for from in ["fe80::1234:5678", "::"] {
+        let from: Ipv6Addr = from.parse().unwrap();
+        let rs = icmp_packet(from, "ff02::2".parse().unwrap(), 255, vec![133, 0, 0, 0, 0, 0, 0, 0]);
+        let m = t.wrap(&rs);
+        let got = lab.send(phone_addr(1), true, m);
+        assert_eq!(got.len(), 1, "an answer to {from}");
+        let ra = t.unwrap(&got[0].1).unwrap();
+        let to = if from.is_unspecified() { "ff02::1".parse().unwrap() } else { from };
+        assert_eq!((ra[40], &ra[24..40]), (134, &to.octets()[..]));
+    }
+    // the phone sends from an address of its own choosing: it's told there too, once
+    let mut own = t.address.octets();
+    own[8..].copy_from_slice(&[2, 5, 0xf6, 0x11, 0, 0, 0, 7]);
+    let own = Ipv6Addr::from(own);
+    for n in [1, 0] {
+        let ping = icmp_packet(own, t.pcscf(), 64, vec![128, 0, 0, 0, 1, 2, 0, 1]);
+        let m = t.wrap(&ping);
+        let ras: Vec<Vec<u8>> = lab.send(phone_addr(1), true, m).iter()
+            .map(|(_, d)| t.unwrap(d).unwrap()).filter(|p| p[40] == 134).collect();
+        assert_eq!(ras.len(), n);
+        assert!(ras.iter().all(|ra| ra[24..40] == own.octets()));
+    }
+    // anything else from outside the phone's /64 is still dropped
+    let ping = icmp_packet("fe80::1234:5678".parse().unwrap(), t.pcscf(), 64, vec![128, 0, 0, 0, 1, 2, 0, 1]);
+    let m = t.wrap(&ping);
+    assert!(lab.send(phone_addr(1), true, m).is_empty());
+}
+
+/// Too big for the tunnel: the packet is still answered, and the phone told to send less.
+#[test]
+fn packet_too_big_through_the_tunnel() {
+    let (mut lab, sims) = Lab::new(&["1001"]);
+    let mut t = connect(&mut lab, &sims[0], Options::default(), 1).unwrap();
+    let (src, dst) = (t.address, t.pcscf());
+    let mut icmp = vec![128, 0, 0, 0, 1, 2, 0, 1];
+    icmp.extend([b'x'; 1400]);
+    let big = icmp_packet(src, dst, 64, icmp);
+    let m = t.wrap(&big);
+    let got: Vec<Vec<u8>> = lab.send(phone_addr(1), true, m).iter().map(|(_, d)| t.unwrap(d).unwrap()).collect();
+    let too_big = got.iter().find(|p| p[40] == 2).expect("a Packet Too Big");
+    assert_eq!((too_big.len(), &too_big[8..24], &too_big[24..40]), (1280, &dst.octets()[..], &src.octets()[..]));
+    assert_eq!(too_big[44..48], 1280u32.to_be_bytes());
+    assert_eq!(too_big[48..], big[..1232]);
+    assert!(got.iter().any(|p| p[40] == 129), "the echo reply too");
 }

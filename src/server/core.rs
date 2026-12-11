@@ -1,5 +1,6 @@
 //! The whole server as a state machine: packets and time in, packets out.
 
+use crate::base::ip;
 use crate::epdg::cert::Identity;
 use crate::config::Config;
 use crate::epdg::ike::{prefix_of, Datagram, Event, Ike, Network, Path, Time};
@@ -8,7 +9,7 @@ use crate::open5gs::{self, Pcrf, S2b};
 use crate::radius::{self, Radius};
 use crate::sim::store::AuthSource;
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
 
 pub struct Core {
     cfg: Config,
@@ -21,6 +22,8 @@ pub struct Core {
     radius: Option<Radius>,
     /// Phones waiting for an address from the SMF.
     waiting: HashMap<String, Waiting>,
+    /// The address each tunnel's phone was last told its MTU at.
+    advertised: HashMap<[u8; 8], Ipv6Addr>,
     /// IPv6 packets for phones, for our network interface.
     pub tun_out: VecDeque<Vec<u8>>,
     /// The same, from the UPF, for strongSwan's network namespace.
@@ -59,6 +62,7 @@ impl Core {
             pcrf: None,
             radius: cfg.radius.clone().map(|r| Radius::new(r.clients, a)),
             waiting: HashMap::new(),
+            advertised: HashMap::new(),
             tun_out: VecDeque::new(),
             epdg_out: VecDeque::new(),
             synced: 0,
@@ -209,6 +213,7 @@ impl Core {
             let mut idle = true;
             while let Some(e) = self.ike.events.pop_front() {
                 idle = false;
+                self.advertise(&e);
                 self.phone_event(now, e);
             }
             while let Some(e) = self.radius.as_mut().and_then(|r| r.events.pop_front()) {
@@ -261,6 +266,36 @@ impl Core {
         }
     }
 
+    /// Tells a phone in one of our tunnels its MTU: when the tunnel comes up (it may be too soon
+    /// for the phone to take it), when it asks, and at each new address it sends from. The phone
+    /// picks its own address in its /64, so the one it got over IKEv2 may never be used; and its
+    /// traffic selectors cover only that /64, so an RA to all nodes or to a link-local address
+    /// may not get through. In Open5GS mode a solicitation from the /64 still goes to the SMF too.
+    fn advertise(&mut self, e: &Event) {
+        let all = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
+        let (prefix, to) = match e {
+            Event::Up { prefix, .. } => {
+                self.advertised.remove(&prefix_of(prefix));
+                (*prefix, all)
+            }
+            Event::Down { prefix, .. } => {
+                self.advertised.remove(&prefix_of(prefix));
+                return;
+            }
+            Event::Solicit { prefix, from } => (*prefix, if from.is_unspecified() { all } else { *from }),
+            Event::Packet { data, .. } => {
+                let from = Ipv6Addr::from(<[u8; 16]>::try_from(&data[8..24]).unwrap());
+                let new = self.advertised.insert(prefix_of(&from), from) != Some(from);
+                if !new && !ip::is_router_solicitation(data) {
+                    return;
+                }
+                (from, from)
+            }
+            _ => return,
+        };
+        self.ike.send_via(&prefix_of(&prefix), &ip::router_advertisement(to));
+    }
+
     fn connected(&self, prefix: &[u8]) -> bool {
         self.ike.has(prefix) || self.radius.as_ref().is_some_and(|r| r.owner(prefix).is_some())
     }
@@ -311,6 +346,7 @@ impl Core {
                 Some(s) => s.uplink(&imsi, &data),
                 None => self.ims.net.receive(now, data),
             },
+            Event::Solicit { .. } => {}
         }
     }
 }

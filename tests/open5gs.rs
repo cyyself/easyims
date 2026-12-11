@@ -438,3 +438,24 @@ fn volte_off() {
     move_to_lte(&mut lab, &mut p);
     assert_eq!(p.register(&mut lab).code(), 403, "over LTE");
 }
+
+/// On LTE too, a packet bigger than 1280 bytes gets a Packet Too Big back, through the UPF.
+#[test]
+fn packet_too_big_on_lte() {
+    let (mut lab, sims, _) = lab(&["1001"]);
+    let mut p = Phone::new(&mut lab, &sims[0], 1, "1001", Style::default());
+    move_to_lte(&mut lab, &mut p);
+    let (me, pcscf) = (p.t.address, p.t.pcscf());
+    let mut big = vec![0x60, 0, 0, 0];
+    big.extend(1408u16.to_be_bytes());
+    big.extend([17, 64]);
+    big.extend(me.octets());
+    big.extend(pcscf.octets());
+    big.extend([0x13, 0xc4, 0x13, 0xc4, 0x05, 0x80, 0, 0]);
+    big.extend([b'x'; 1400]);
+    lab.from_lte(&big);
+    let back = lab.to_lte(me);
+    let too_big = back.iter().find(|q| q[6] == 58 && q[40] == 2).expect("a Packet Too Big");
+    assert_eq!((too_big.len(), &too_big[8..24]), (1280, &pcscf.octets()[..]));
+    assert_eq!(too_big[44..48], 1280u32.to_be_bytes());
+}
