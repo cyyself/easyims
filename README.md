@@ -161,7 +161,7 @@ It writes the SIM's IMSI, ICCID, Ki and OPc (Milenage), and takes out the test p
 
 ### Other setups
 
-- [Open5GS](docs/open5gs.md): VoLTE, and moving between LTE and Wi-Fi
+- [Open5GS](docs/open5gs.md): VoLTE, and moving between LTE and Wi-Fi. Set the SMF's `mtu` to 1450, or iPhones lose IMS on LTE
 - [strongSwan](docs/strongswan.md) as the ePDG, over RADIUS
 - [Several servers](docs/cluster.md) sharing SIMs, calls and texts
 - [Wireshark](docs/wireshark.md): look inside the tunnels

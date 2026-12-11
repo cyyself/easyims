@@ -2,7 +2,7 @@
 
 easyims can work next to an Open5GS LTE network: the same numbers work over LTE and Wi-Fi, and a phone can move between them, even during a call. You don't need Kamailio or strongSwan. Linux only.
 
-> Tested only against a simulated Open5GS so far.
+> Tested against a simulated Open5GS, and with iPhones (iOS 27.2.1) on a real eNB with Open5GS `main` and the patches below.
 
 ```
               HSS   SMF   PCRF
@@ -15,8 +15,8 @@ easyims can work next to an Open5GS LTE network: the same numbers work over LTE 
 
 | You want | Open5GS |
 |---|---|
-| VoLTE, and Wi-Fi Calling with the same numbers | Should work unmodified |
-| Moving between LTE and Wi-Fi | Six patches, below |
+| VoLTE, and Wi-Fi Calling with the same numbers | Unmodified, with `mtu: 1450` in `smf.yaml` (step 2): with Open5GS's usual 1400, iPhones lose IMS on LTE |
+| Moving between LTE and Wi-Fi | Six patches, below, and the same `mtu: 1450` |
 
 Based on Open5GS `main` of 29 November 2026, handover needs these changes, which weren't in it yet. They're in [`open5gs/open5gs.patch`](../open5gs/open5gs.patch), with how to apply it in [`open5gs/README.md`](../open5gs/README.md):
 
@@ -41,13 +41,16 @@ A phone can move from LTE to Wi-Fi only if it also has another LTE session, such
 ConnectPeer = "easyims.localdomain" { ConnectTo = "127.0.0.30"; No_TLS; };
 ```
 
-**2. Tell LTE phones where the IMS is.** In `smf.yaml`:
+**2. Tell LTE phones where the IMS is, and their MTU.** In `smf.yaml`:
 
 ```yaml
 smf:
   p-cscf:
     - fd00:ea51:1e55::1
+  mtu: 1450
 ```
+
+iPhones need `mtu: 1450`, not Open5GS's usual 1400: they send SIP over UDP in 1448-byte fragments on LTE, and with 1400 their modem drops them (see "A phone loses IMS on LTE" in [If it doesn't work](#if-it-doesnt-work)). 1450 still fits GTP-U over IPv4 on 1500-byte Ethernet between the eNB and the core.
 
 **3. Give subscribers an `ims` APN** with type IPv6 and QCI 5. For call QoS, add PCC rules with QCI 1 (voice) and 2 (video).
 
@@ -75,6 +78,26 @@ easyims sim link 1001 001010000000001
 2. During the call, turn Wi-Fi off on the Wi-Fi phone. The call should continue on LTE.
 3. Turn Wi-Fi back on. The call should return to it.
 
+## Calls between LTE and Wi-Fi
+
+On LTE, a call needs a voice bearer: capacity the network sets aside for the call's sound. easyims asks the PCRF for it once both phones have said where they want their sound, and Open5GS sets it up.
+
+IMS phones use **preconditions** (RFC 3312) so that a phone doesn't ring before the call can have sound. In its SDP, each phone says whether its own resources are ready (`a=curr:qos local sendrecv`) or not yet (`local none`), and what it needs (`a=des:qos`). The callee only rings once its resources are ready (RFC 3312 section 6).
+
+**The `a=inactive` habit.** Earlier versions of TS 24.229 told phones to offer `a=inactive` until their resources were ready, and to switch the sound on later with a new offer. The current version doesn't, but iPhones still do it. So the sound only comes on if someone sends a new offer with `a=sendrecv`.
+
+**Where it breaks: a Wi-Fi caller and an LTE callee** (seen with two iPhones):
+
+1. The caller on Wi-Fi offers `a=inactive`. Its own resources are ready at once, and it says so in its PRACK, still `a=inactive`.
+2. The callee on LTE says "not ready" (`curr:qos local none`) in all its answers, rings once its bearer is up, and is answered with a 200 OK without SDP.
+3. The caller must not ask the callee to confirm when it's ready (TS 24.229 6.1.2), so the callee has no duty to send an UPDATE (RFC 3312 section 7). Neither phone ever offers `a=sendrecv`.
+
+The call connects, and neither phone sends any sound. Each phone follows the rules; together they don't work. (Setting up the callee's bearer earlier doesn't help: the iPhone still says "not ready".)
+
+**What easyims does:** when the call is answered (after the ACK), if what the phones last agreed still leaves the sound off and they use preconditions, easyims sends each phone an UPDATE in the other's name. It offers the same media as before, with `a=sendrecv` and both ends' resources ready (`curr:qos local sendrecv`, `remote sendrecv`). The phones answer, and the sound comes on. easyims keeps the dialogs in order: its UPDATEs take a sequence number in each phone's name, so it renumbers that phone's later requests. If a phone refuses the UPDATE, the call goes on, and easyims logs it. Calls that already agreed on `a=sendrecv` get no UPDATE.
+
+**Probably a lost UPDATE, not the iPhones' rules.** Every time easyims had to switch the sound on, the caller was a phone that sends SIP over UDP, on a network whose SMF had `mtu: 1400` (see "A phone loses IMS on LTE" in the table below: such a phone's big messages never leave it on LTE). After the SMF's `mtu` went to 1450, the same caller set up a call on its own: 183 from the callee with `conf:qos remote sendrecv`, PRACK, then the caller's own UPDATE with `a=sendrecv` and `curr:qos local sendrecv`, answered `a=sendrecv`, then 180 and 200, with nothing from easyims. So in the calls above, the caller's UPDATE (or the PRACK's SDP) was most likely a big UDP message lost on the way, and the steps above describe what got through, not what the phones meant to do. That isn't proven: the lost fragments never reached easyims. easyims still does what's above, and logs it; if a lab with `mtu: 1450` never sees `the call was answered without sound: switching it on`, it isn't needed there.
+
 ## If it doesn't work
 
 | You see | Try |
@@ -84,3 +107,5 @@ easyims sim link 1001 001010000000001
 | `the SMF refused ... (cause 126)` | The phone has no other LTE session |
 | `the HSS refused ...: unknown IMSI` | The SIM isn't in Open5GS |
 | LTE phones don't register | Step 2, then reconnect the phone. Check `ip -6 route get fd00:ea51:1e55::1` says `easyims0` |
+| A phone loses IMS on LTE (at once, or after moving from Wi-Fi): it keeps resending a big SIP message, and only its last IP fragment arrives | The phone sends SIP over UDP and splits big messages into IP fragments. iPhones (iOS 27.2.1, Qualcomm modem) size them for about 1450 bytes on LTE (1448-byte first fragments), whatever MTU the network gives; the modem, though, drops anything bigger than the network's MTU before it reaches the radio. With Open5GS's usual `mtu: 1400` in `smf.yaml`, every first fragment is lost inside the phone: nothing shows on the eNB's side. Set `mtu: 1450` in `smf.yaml` (it's for every APN; GTP-U over IPv4 adds 36 bytes, so 1450 still fits 1500-byte Ethernet between the eNB and the core, but not GTP-U over IPv6) and restart the SMF; phones take it when they next connect. Nothing from easyims makes iPhones send less or use TCP: they ignore the Router Advertisement MTU and Packet Too Big, ignore `transport=tcp` in routes, and stop registering if SIP over UDP is refused (513 Message Too Large, before or inside IPsec, or port unreachable). Over TCP, easyims announces an MSS of 1155 bytes, so its own packets always fit. |
+| Call connects but no sound, Wi-Fi caller to LTE callee | First check the SMF's `mtu` is 1450 (next row up). easyims should log `the call was answered without sound: switching it on`, then `sound switched on` for each phone. If a phone `refused our UPDATE`, send easyims's log and a capture ([wireshark.md](wireshark.md)) |
