@@ -407,3 +407,111 @@ fn rtcp_elsewhere() {
     a.pump(&mut lab);
     assert_eq!(a.rtp.pop_front().unwrap().1, 7001);
 }
+
+/// An SDP with preconditions and the sound off, as iPhones send until they're ready.
+fn inactive(addr: Ipv6Addr, port: u16, version: u32, local: &str, remote: &str, more: &str) -> String {
+    format!("v=0\r\no=- 7 {version} IN IP6 {addr}\r\ns=-\r\nc=IN IP6 {addr}\r\nt=0 0\r\nm=audio {port} RTP/AVP 98 99\r\na=rtpmap:98 AMR-WB/16000\r\na=rtpmap:99 telephone-event/16000\r\na=curr:qos local {local}\r\na=curr:qos remote {remote}\r\na=des:qos mandatory local sendrecv\r\na=des:qos mandatory remote sendrecv\r\n{more}a=rtcp:{}\r\na=inactive\r\n", port + 1)
+}
+
+fn sound_is_on(m: &ue::ims::Sip, version: u32) {
+    let body = String::from_utf8(m.body.clone()).unwrap();
+    assert!(body.contains("a=sendrecv") && !body.contains("a=inactive") && !body.contains("conf:qos"), "{body}");
+    assert!(body.contains("a=curr:qos local sendrecv\r\na=curr:qos remote sendrecv\r\n") && body.contains("a=des:qos mandatory remote sendrecv"), "{body}");
+    assert!(body.contains(&format!("o=- 7 {version} IN IP6 ")), "{body}");
+}
+
+/// Seen with two iPhones, a Wi-Fi caller and an LTE callee: both offer a=inactive until ready,
+/// the caller says it's ready in its PRACK, the callee never says so, and the 200 OK has no SDP.
+/// Nobody offers sendrecv, so easyims does, to each side.
+#[test]
+fn sound_switched_on_when_nobody_does() {
+    let (mut lab, mut a, mut b) = pair([udp(), udp()]);
+    let offer = inactive(a.me(), 5000, 1, "none", "none", "");
+    let mut da = invite(&mut lab, &mut a, "tel:1002", &offer);
+    assert_eq!(a.next(&mut lab).code(), 100);
+    let inv = b.next(&mut lab);
+    let rel = format!("{SDP}Contact: {}\r\nRequire: 100rel\r\nRSeq: 1\r\n", b.contact());
+    b.respond(&mut lab, &inv, 183, "Session Progress", &rel, inactive(b.me(), 6000, 1, "none", "none", "a=conf:qos remote sendrecv\r\n").as_bytes());
+    let r = a.next(&mut lab);
+    assert_eq!(r.code(), 183);
+    da.remote = r.get("To").into();
+    da.target = r.get("Contact").trim_matches(['<', '>']).into();
+    // the caller is ready: it says so in its PRACK, still inactive
+    let ready = inactive(a.me(), 5000, 2, "sendrecv", "none", "");
+    da.send(&mut lab, &mut a, "PRACK", &format!("RAck: 1 1 INVITE\r\n{SDP}"), ready.as_bytes());
+    let m = b.next(&mut lab);
+    assert_eq!((m.method(), m.get("CSeq")), ("PRACK", "2 PRACK"));
+    b.respond(&mut lab, &m, 200, "OK", SDP, inactive(b.me(), 6000, 2, "none", "sendrecv", "").as_bytes());
+    assert_eq!(a.next(&mut lab).get("CSeq"), "2 PRACK");
+    b.respond(&mut lab, &inv, 180, "Ringing", &format!("Contact: {}\r\n", b.contact()), &[]);
+    assert_eq!(a.next(&mut lab).code(), 180);
+    b.respond(&mut lab, &inv, 200, "OK", &format!("Contact: {}\r\n", b.contact()), &[]);
+    assert_eq!(a.next(&mut lab).code(), 200);
+    let last = std::mem::replace(&mut da.cseq, 1);
+    da.send(&mut lab, &mut a, "ACK", "", &[]);
+    da.cseq = last;
+    assert_eq!(b.next(&mut lab).method(), "ACK");
+
+    // an UPDATE to each, in the other's name
+    let ub = b.next(&mut lab);
+    assert_eq!((ub.method(), ub.get("CSeq"), ub.get("From")), ("UPDATE", "3 UPDATE", da.local.as_str()));
+    assert_eq!(ub.get("To"), da.remote);
+    sound_is_on(&ub, 3);
+    let ua = a.next(&mut lab);
+    assert_eq!((ua.method(), ua.get("CSeq"), ua.get("From"), ua.get("To")), ("UPDATE", "1 UPDATE", da.remote.as_str(), da.local.as_str()));
+    sound_is_on(&ua, 3);
+    let (to_a, to_b) = (sdp_target(&ub), sdp_target(&ua));
+    let on = |addr, port| inactive(addr, port, 3, "sendrecv", "sendrecv", "").replace("a=inactive", "a=sendrecv");
+    b.respond(&mut lab, &ub, 200, "OK", SDP, on(b.me(), 6000).as_bytes());
+    a.respond(&mut lab, &ua, 200, "OK", SDP, on(a.me(), 5000).as_bytes());
+    assert!(a.quiet(&mut lab) && b.quiet(&mut lab), "the answers aren't passed on");
+    sound(&mut lab, &mut a, &mut b, to_a, to_b);
+
+    // the caller's next request comes after our UPDATE in its name; its answer, as it numbered it
+    da.send(&mut lab, &mut a, "BYE", "", &[]);
+    let bye = b.next(&mut lab);
+    assert_eq!(bye.get("CSeq"), "4 BYE");
+    b.respond(&mut lab, &bye, 200, "OK", "", &[]);
+    assert_eq!(a.next(&mut lab).get("CSeq"), "3 BYE");
+}
+
+/// One way is a choice, as on hold: a call that starts sendonly with preconditions met late
+/// gets no UPDATE either.
+#[test]
+fn no_update_for_one_way_sound() {
+    let (mut lab, mut a, mut b) = pair([udp(), udp()]);
+    let send = |s: String| s.replace("a=inactive", "a=sendonly");
+    let recv = |s: String| s.replace("a=inactive", "a=recvonly");
+    let offer = send(inactive(a.me(), 5000, 1, "none", "none", ""));
+    let mut da = invite(&mut lab, &mut a, "tel:1002", &offer);
+    assert_eq!(a.next(&mut lab).code(), 100);
+    let inv = b.next(&mut lab);
+    let rel = format!("{SDP}Contact: {}\r\nRequire: 100rel\r\nRSeq: 1\r\n", b.contact());
+    b.respond(&mut lab, &inv, 183, "Session Progress", &rel, recv(inactive(b.me(), 6000, 1, "none", "none", "a=conf:qos remote sendrecv\r\n")).as_bytes());
+    let r = a.next(&mut lab);
+    assert_eq!(r.code(), 183);
+    da.remote = r.get("To").into();
+    da.target = r.get("Contact").trim_matches(['<', '>']).into();
+    let ready = send(inactive(a.me(), 5000, 2, "sendrecv", "none", ""));
+    da.send(&mut lab, &mut a, "PRACK", &format!("RAck: 1 1 INVITE\r\n{SDP}"), ready.as_bytes());
+    let m = b.next(&mut lab);
+    b.respond(&mut lab, &m, 200, "OK", SDP, recv(inactive(b.me(), 6000, 2, "none", "sendrecv", "")).as_bytes());
+    assert_eq!(a.next(&mut lab).get("CSeq"), "2 PRACK");
+    b.respond(&mut lab, &inv, 200, "OK", &format!("Contact: {}\r\n", b.contact()), &[]);
+    assert_eq!(a.next(&mut lab).code(), 200);
+    let last = std::mem::replace(&mut da.cseq, 1);
+    da.send(&mut lab, &mut a, "ACK", "", &[]);
+    da.cseq = last;
+    assert_eq!(b.next(&mut lab).method(), "ACK");
+    assert!(a.quiet(&mut lab) && b.quiet(&mut lab), "no UPDATE");
+}
+
+/// Only when the sound would stay off: a call that agreed on sendrecv gets no UPDATE.
+#[test]
+fn no_update_when_the_sound_is_on() {
+    let (mut lab, mut a, mut b) = pair([udp(), udp()]);
+    let (mut da, _) = talk(&mut lab, &mut a, &mut b, "tel:1002");
+    assert!(a.quiet(&mut lab) && b.quiet(&mut lab));
+    da.send(&mut lab, &mut a, "BYE", "", &[]);
+    assert_eq!(b.next(&mut lab).get("CSeq"), "4 BYE", "as the phone numbered it");
+}

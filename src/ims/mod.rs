@@ -89,6 +89,8 @@ enum Owner {
     Phone(String),
     /// The SMS centre: a message's id.
     Sms(u64),
+    /// Our own UPDATE that switches a call's sound on: the call, and the side it went to.
+    Update(String, usize),
 }
 
 pub struct Ims {
@@ -539,6 +541,7 @@ impl Ims {
             Owner::Nobody => {}
             Owner::Sms(id) => self.sms_response(now, id, m.code()),
             Owner::Phone(key) => self.call_response(now, &key, m),
+            Owner::Update(call, side) => self.update_response(call, side, m),
         }
     }
 

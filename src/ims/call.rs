@@ -76,6 +76,13 @@ pub struct Call {
     /// When it was answered, for how long it lasted.
     answered_at: Option<Time>,
     seen: Time,
+    /// The session description each side was last given (as we passed it on).
+    sent: [Option<String>; 2],
+    /// Requests we sent in each side's name (our UPDATEs): its later CSeqs move up by as many,
+    /// and the versions in its o= lines.
+    shift: [u32; 2],
+    /// Whether the sound was checked once the call was answered.
+    checked: bool,
 }
 
 impl Call {
@@ -186,6 +193,71 @@ fn drop_tag(m: &mut Msg, header: &str, tag: &str) {
     }
 }
 
+/// Moves a request's CSeq (and a PRACK's RAck) up by `by`: the requests we sent in its
+/// sender's name took the numbers in between.
+fn shift_cseq(m: &mut Msg, by: u32) {
+    if by == 0 {
+        return;
+    }
+    if let Some((n, method)) = m.cseq().map(|(n, x)| (n, x.to_string())) {
+        m.set("CSeq", format!("{} {method}", n + by));
+    }
+    let rack: Option<Vec<String>> = m.get("RAck").map(|r| r.split_whitespace().map(String::from).collect());
+    if let Some([rseq, n, method]) = rack.as_deref() {
+        if let Ok(n) = n.parse::<u32>() {
+            m.set("RAck", format!("{rseq} {} {method}", n + by));
+        }
+    }
+}
+
+/// Whether a session description leaves any stream's sound off. One way (sendonly, recvonly)
+/// is a choice, such as hold, and stays as it is.
+fn silent(sdp: &str) -> bool {
+    let mut session = "sendrecv";
+    let mut streams: Vec<(bool, &str)> = vec![];
+    for l in sdp.lines().map(str::trim) {
+        if let Some(rest) = l.strip_prefix("m=") {
+            let live = rest.split(' ').nth(1).is_some_and(|p| p != "0");
+            streams.push((live, session));
+        } else if let Some(d) = l.strip_prefix("a=").filter(|d| matches!(*d, "sendrecv" | "sendonly" | "recvonly" | "inactive")) {
+            match streams.last_mut() {
+                Some(s) => s.1 = d,
+                None => session = d,
+            }
+        }
+    }
+    streams.iter().any(|(live, d)| *live && *d == "inactive")
+}
+
+/// A new offer of the same media with the sound on: inactive becomes sendrecv (one way stays one
+/// way), both ends' resources ready, and the next version.
+fn sound_on(sdp: &str) -> String {
+    let mut out = String::new();
+    let mut said = false;
+    for l in sdp.lines().map(|l| l.trim_end_matches('\r')) {
+        if l.starts_with("m=") {
+            said = false;
+        }
+        if let Some(o) = l.strip_prefix("o=") {
+            let mut w: Vec<String> = o.split(' ').map(String::from).collect();
+            if let Some(v) = w.get_mut(2) {
+                *v = v.parse::<u64>().map_or(v.clone(), |n| (n + 1).to_string());
+            }
+            out += &format!("o={}\r\n", w.join(" "));
+        } else if l == "a=inactive" {
+            out += "a=sendrecv\r\n";
+        } else if l.starts_with("a=curr:qos") {
+            if !said {
+                out += "a=curr:qos local sendrecv\r\na=curr:qos remote sendrecv\r\n";
+                said = true;
+            }
+        } else if !l.starts_with("a=conf:qos") && !l.is_empty() {
+            out += &format!("{l}\r\n");
+        }
+    }
+    out
+}
+
 impl Ims {
     /// A request that starts a call.
     pub(super) fn invite(&mut self, now: Time, key: &str, imsi: &str, auth: &mut dyn AuthSource) {
@@ -221,7 +293,7 @@ impl Ims {
         self.reply(now, key, 100, "Trying");
         let side = |imsi: &str, peer: Option<String>| Side { imsi: imsi.into(), peer, ..Side::default() };
         let sides = [side(imsi, self.peer_of(imsi)), side(&callee, self.peer_of(&callee))];
-        self.calls.insert(call_id.clone(), Call { sides, streams: vec![], offers: [None, None], before: None, answered: false, answered_at: None, seen: now });
+        self.calls.insert(call_id.clone(), Call { sides, streams: vec![], offers: [None, None], before: None, answered: false, answered_at: None, seen: now, sent: [None, None], shift: [0, 0], checked: false });
         let contact = self.regs.get(&callee).map(|r| r.contact.clone());
         let hop = |i: &str| self.regs.get(i).map(|r| format!("<sip:[{}]:{};lr>", self.addr, if r.sec.is_some() { PS } else { SIP }));
         let (ours, theirs) = (hop(imsi), hop(&callee));
@@ -265,6 +337,8 @@ impl Ims {
             return;
         };
         let to = self.calls[&call_id].sides[1 - from].imsi.clone();
+        let mut req = req;
+        shift_cseq(&mut req, self.calls[&call_id].shift[from]);
         if !self.reachable(&to) {
             if let Some(k) = key {
                 self.reply(now, k, 480, "Not Registered");
@@ -280,10 +354,76 @@ impl Ims {
             }
             return;
         };
+        let ack = m.method() == "ACK";
         let b = self.send(now, &to, m, key.map_or(Owner::Nobody, |k| Owner::Phone(k.into())));
         if let Some(tx) = key.and_then(|k| self.server.get_mut(k)) {
             tx.forwarded = b;
         }
+        if ack {
+            self.switch_sound_on(now, &call_id);
+        }
+    }
+
+    /// Once a call is answered (its ACK passed on), if the sound agreed is still off only because
+    /// of preconditions, switches it on with an UPDATE to each side.
+    ///
+    /// iPhones offer a=inactive until their resources are ready, and a callee on LTE says "not
+    /// ready" in all its answers. Then nothing obliges either phone to offer sendrecv (TS 24.229
+    /// 6.1.2, 6.1.3; RFC 3312 sections 6 and 7): the callee rings once it's ready, the call is
+    /// answered, and there's no sound. So we do it: each side gets an UPDATE in the other's name,
+    /// with what it was last given, sendrecv, and both ends' resources ready.
+    fn switch_sound_on(&mut self, now: Time, call_id: &str) {
+        let Some(c) = self.calls.get_mut(call_id).filter(|c| c.answered && !c.checked) else { return };
+        c.checked = true;
+        let [Some(a), Some(b)] = &c.sent else { return };
+        if !(a.contains("a=curr:qos") || b.contains("a=curr:qos")) || !(silent(a) || silent(b)) {
+            return;
+        }
+        // phones on other servers: those servers pass on what they send
+        if c.sides.iter().any(|s| s.peer.is_some()) {
+            return;
+        }
+        log!("ims: the call was answered without sound: switching it on");
+        for k in 0..2 {
+            let j = 1 - k;
+            let c = self.calls.get_mut(call_id).unwrap();
+            let Some(body) = c.sent[k].as_deref().map(sound_on) else { continue };
+            c.sides[j].cseq += 1;
+            c.shift[j] += 1;
+            let (to, me) = (&c.sides[k], &c.sides[j]);
+            let mut m = Msg::request("UPDATE", &to.contact);
+            m.add("Max-Forwards", "70").add("From", me.id.clone()).add("To", to.id.clone()).add("Call-ID", call_id);
+            m.add("CSeq", format!("{} UPDATE", me.cseq)).add("Contact", format!("<{}>", me.contact));
+            m.add("Content-Type", "application/sdp");
+            m.body = body.clone().into_bytes();
+            c.sent[k] = Some(body);
+            let imsi = to.imsi.clone();
+            self.send(now, &imsi, m, Owner::Update(call_id.into(), k));
+        }
+    }
+
+    /// A phone's answer to our UPDATE. Not passed on: the other side has its own.
+    pub(super) fn update_response(&mut self, call_id: String, side: usize, m: Msg) {
+        let code = m.code();
+        let who = self.calls.get(&call_id).map(|c| c.sides[side].imsi.clone()).unwrap_or_default();
+        let number = self.number_of(&who).unwrap_or(who);
+        if code >= 300 {
+            log!("ims: {number} refused our UPDATE ({code}); the call goes on");
+            return;
+        }
+        if code < 200 {
+            return;
+        }
+        // where it wants its sound now
+        if let Some(r) = find_sdp(&m) {
+            if let Some((_, media)) = self.sdp(&call_id, side, &m.body[r]) {
+                if let Some(c) = self.calls.get_mut(&call_id) {
+                    c.agree(side, media);
+                }
+                self.reserve(&call_id);
+            }
+        }
+        log!("ims: sound switched on for {number}");
     }
 
     pub(super) fn cancel(&mut self, now: Time, key: &str, invite_key: &str) {
@@ -366,6 +506,7 @@ impl Ims {
         let mut media = None;
         if let Some(r) = find_sdp(&m) {
             let (text, streams) = self.sdp(call_id, from, &m.body[r.clone()])?;
+            self.calls.get_mut(call_id)?.sent[1 - from] = Some(String::from_utf8_lossy(&text).into());
             m.body.splice(r, text);
             media = Some(streams);
         }
@@ -393,10 +534,15 @@ impl Ims {
             None => return self.reply(now, key, 481, "Call Does Not Exist"),
         };
         let vias: Vec<String> = m.values("Via").iter().skip(1).map(|v| v.to_string()).collect();
+        let theirs = tx.req.get("CSeq").map(String::from);
         let Some(mut m) = self.pass_on(now, &call_id, from, m, asked) else {
             return self.reply(now, key, 500, "Bad Answer");
         };
         m.set_values("Via", &vias);
+        // as the phone numbered it, before any shift
+        if let Some(c) = theirs {
+            m.set("CSeq", c);
+        }
         self.answer(now, key, m);
         let Some(call) = self.calls.get_mut(&call_id) else { return };
         match &method[..] {
@@ -576,7 +722,9 @@ impl Ims {
                 out += &format!("c=IN IP6 {me}\r\n");
             } else if l.starts_with("o=") {
                 let w: Vec<&str> = l.split(' ').collect();
-                out += &format!("{} IN IP6 {me}\r\n", w.get(..3)?.join(" "));
+                // later than any we sent in its name
+                let version = w.get(2)?.parse::<u64>().ok()?.saturating_add(call.shift[from] as u64);
+                out += &format!("{} {} {version} IN IP6 {me}\r\n", w.first()?, w.get(1)?);
             } else if l.starts_with("a=rtcp:") {
                 out += &format!("a=rtcp:{}\r\n", call.streams[i?].port[1 - from] + 1);
             } else if !l.starts_with("a=candidate:") {
