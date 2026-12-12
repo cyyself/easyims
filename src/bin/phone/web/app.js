@@ -175,6 +175,7 @@ async function startSound() {
 
 function stopSound() {
   if (!sound) return;
+  stopMusic();
   const s = sound;
   sound = null;
   s.ws.onclose = null;
@@ -209,8 +210,75 @@ function syncSound() {
 // mute: the microphone track gives silence, so the other side still gets packets
 let muted = false, padOpen = false;
 function applyMute() {
-  if (sound) sound.stream.getAudioTracks().forEach((t) => (t.enabled = !muted));
+  // music, while it plays, goes in place of the microphone
+  if (sound) sound.stream.getAudioTracks().forEach((t) => (t.enabled = !muted && !music));
 }
+
+// music into the call: a file the browser decodes, mixed down to mono at 32 kHz (the
+// phone's rate) by the browser's own resampler, so nothing above 16 kHz folds back in.
+// It plays in place of the microphone, muted or not, and quietly here too.
+let music = null, musicLoading = false;
+async function playMusic(file) {
+  if (!sound) return;
+  musicLoading = true;
+  renderCall();
+  try {
+    const data = await file.arrayBuffer();
+    const decoded = await new OfflineAudioContext(1, 1, 32000).decodeAudioData(data);
+    const mix = new OfflineAudioContext(1, decoded.length, 32000);
+    const m = mix.createBufferSource();
+    m.buffer = decoded;
+    m.connect(mix.destination);
+    m.start();
+    const mono = await mix.startRendering();
+    if (!sound) return; // the call ended meanwhile
+    stopMusic();
+    const c = audioContext();
+    const src = c.createBufferSource();
+    src.buffer = mono;
+    const send = c.createGain(), hear = c.createGain();
+    send.gain.value = 0.8;
+    hear.gain.value = 0.3;
+    src.connect(send).connect(sound.mic);
+    src.connect(hear).connect(c.destination);
+    music = { src, send, hear, name: file.name };
+    src.onended = () => {
+      if (music && music.src === src) {
+        stopMusic();
+        renderCall();
+      }
+    };
+    applyMute();
+    src.start();
+  } catch (err) {
+    toast("Can't play " + file.name + ": " + (err.message || "not a sound file this browser knows"));
+  } finally {
+    musicLoading = false;
+    renderCall();
+  }
+}
+function stopMusic() {
+  if (!music) return;
+  const m = music;
+  music = null;
+  m.src.onended = null;
+  try { m.src.stop(); } catch (_) {}
+  for (const n of [m.src, m.send, m.hear]) n.disconnect();
+  applyMute();
+}
+$("music").addEventListener("click", () => {
+  if (music) {
+    stopMusic();
+    renderCall();
+  } else if (sound && !musicLoading) {
+    $("music-file").click();
+  }
+});
+$("music-file").addEventListener("change", (e) => {
+  const f = e.target.files[0];
+  e.target.value = "";
+  if (f) playMusic(f);
+});
 $("mute").addEventListener("click", () => {
   muted = !muted;
   applyMute();
@@ -558,6 +626,10 @@ function renderCall() {
   $("mute").classList.toggle("on", muted);
   $("mute-label").textContent = muted ? "Unmute" : "Mute";
   $("pad").classList.toggle("on", padOpen);
+  $("music").hidden = !talking || !sound;
+  $("music").classList.toggle("on", !!music);
+  $("music").title = music ? "Playing " + music.name : "Play a music file into the call";
+  $("music-label").textContent = musicLoading ? "Loading…" : music ? "Stop music" : "Music";
   renderVideo(c, talking);
   $("call-codec").textContent = c.codec ? "HD voice · " + c.codec : "";
   chip();
