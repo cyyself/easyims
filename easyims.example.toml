@@ -24,6 +24,9 @@
 # realm = "localdomain"
 # apn = "ims"
 # tun = "easyims0"
+# video_bearer = true              # a bearer of its own (QCI 2) for call video, as for sound
+#                                  # (QCI 1); false: video on the ims APN's default bearer,
+#                                  # but then phones that wait for their bearer send no video
 
 # Uncomment to check SIMs for strongSwan or Wi-Fi: see docs/strongswan.md
 # [radius]

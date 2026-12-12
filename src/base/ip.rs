@@ -187,10 +187,20 @@ pub fn fragment(packet: Vec<u8>) -> Vec<Vec<u8>> {
     }).collect()
 }
 
+/// Packets one source may have half put together. On LTE a packet's first fragment (with the
+/// UDP ports) goes on the call's bearer and the rest on the default bearer, so a burst of video
+/// packets arrives as many first fragments before their other halves.
+const PARTIAL_PER_SOURCE: usize = 64;
+/// And from all sources together: in packets, and in bytes held.
+const PARTIAL_MAX: usize = 1024;
+const PARTIAL_BYTES: usize = 16 << 20;
+
 /// Puts fragments back together.
 #[derive(Default)]
 pub struct Reassembler {
     partial: Vec<Partial>,
+    /// Bytes held in `partial`.
+    held: usize,
 }
 
 struct Partial {
@@ -214,14 +224,17 @@ impl Reassembler {
         if p.next != FRAGMENT {
             return Some(packet);
         }
-        self.partial.retain(|x| x.deadline > now);
+        if self.partial.iter().any(|x| x.deadline <= now) {
+            self.partial.retain(|x| x.deadline > now);
+            self.held = self.partial.iter().map(|x| x.parts.values().map(Vec::len).sum::<usize>()).sum();
+        }
         let f = p.payload;
         if f.len() <= 8 {
             return None;
         }
         let off = u16::from_be_bytes([f[2], f[3]]);
         let (start, more, data) = ((off & !7) as usize, off & 1 == 1, f[8..].to_vec());
-        if start + data.len() > 65_000 || (more && data.len() % 8 != 0) {
+        if start + data.len() > 65_000 || (more && data.len() % 8 != 0) || self.held + data.len() > PARTIAL_BYTES {
             return None;
         }
         let key = (p.src, f[4..8].try_into().unwrap());
@@ -229,7 +242,7 @@ impl Reassembler {
             Some(i) => i,
             None => {
                 // no phone can crowd out the others
-                if self.partial.iter().filter(|x| x.key.0 == p.src).count() >= 4 || self.partial.len() >= 256 {
+                if self.partial.iter().filter(|x| x.key.0 == p.src).count() >= PARTIAL_PER_SOURCE || self.partial.len() >= PARTIAL_MAX {
                     return None;
                 }
                 self.partial.push(Partial { key, next: f[0], deadline: now + 5_000, parts: Default::default(), total: None });
@@ -242,11 +255,13 @@ impl Reassembler {
         let overlap = x.parts.range(..end).next_back().is_some_and(|(o, d)| o + d.len() > start && (*o, d.len()) != (start, data.len()));
         let total = if more { x.total } else { Some(end) };
         if overlap || total.is_some_and(|t| t != x.total.unwrap_or(t) || x.parts.iter().any(|(o, d)| o + d.len() > t) || end > t) {
-            self.partial.remove(i);
+            let gone = self.partial.remove(i);
+            self.held -= gone.parts.values().map(Vec::len).sum::<usize>();
             return None;
         }
         x.total = total;
-        x.parts.insert(start, data);
+        let (n, before) = (data.len(), x.parts.insert(start, data));
+        self.held = self.held + n - before.map_or(0, |b| b.len());
         let mut all = vec![];
         for (o, d) in &x.parts {
             if *o != all.len() {
@@ -259,6 +274,7 @@ impl Reassembler {
         }
         let next = x.next;
         self.partial.remove(i);
+        self.held -= all.len();
         Some(build(p.src, p.dst, next, &all))
     }
 }
@@ -278,7 +294,30 @@ mod tests {
         let mut r = Reassembler::default();
         let out: Vec<_> = f.into_iter().filter_map(|p| r.receive(0, p)).collect();
         assert_eq!(out, [whole]);
-        assert!(r.partial.is_empty());
+        assert!(r.partial.is_empty() && r.held == 0);
+    }
+
+    /// A burst of video on LTE: every packet's first fragment, then all the second ones.
+    #[test]
+    fn first_fragments_ahead_of_the_rest() {
+        let (a, b) = ("fd00::1".parse().unwrap(), "fd00::2".parse().unwrap());
+        let whole: Vec<Vec<u8>> = (0..40u16).map(|n| udp((a, 1), (b, 2), &vec![n as u8; 1300])).collect();
+        let pieces: Vec<Vec<Vec<u8>>> = whole.iter().map(|w| fragment(w.clone())).collect();
+        assert!(pieces.iter().all(|p| p.len() == 2));
+        let mut r = Reassembler::default();
+        let mut out = vec![];
+        for k in 0..2 {
+            out.extend(pieces.iter().filter_map(|p| r.receive(0, p[k].clone())));
+        }
+        assert_eq!(out, whole);
+        assert!(r.partial.is_empty() && r.held == 0);
+        // but no source holds more than its share, and nothing more than the limit overall
+        for n in 0..PARTIAL_PER_SOURCE + 5 {
+            r.receive(0, fragment(udp((a, 1), (b, 2), &vec![n as u8; 1300])).remove(0));
+        }
+        assert_eq!(r.partial.len(), PARTIAL_PER_SOURCE);
+        r.receive(10_000, fragment(udp((a, 1), (b, 2), &[1; 1300])).remove(1));
+        assert!(r.partial.len() <= 1);
     }
 
     #[test]

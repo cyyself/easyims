@@ -365,7 +365,8 @@ fn pcrf_ends_a_session() {
     let mut pcrf = Pcrf::connect(addr, id(), Settings::default().pcscf);
     wait("a connection", || (!log.lock().unwrap().is_empty()).then_some(()));
     let flow = Flow { video: false, rtp: (5000, 20000), rtcp: (5001, 20001) };
-    pcrf.handle(Qos::Set { call: "x".into(), side: 0, ue: "2001:db8::1".parse().unwrap(), flows: vec![flow] });
+    let video = Flow { video: true, rtp: (5002, 20002), rtcp: (5003, 20003) };
+    pcrf.handle(Qos::Set { call: "x".into(), side: 0, ue: "2001:db8::1".parse().unwrap(), flows: vec![flow, video] });
     let end = wait("an STR", || {
         pcrf.poll();
         log.lock().unwrap().iter().find(|m| m.0 == 275).map(|m| m.1.clone())
@@ -375,6 +376,12 @@ fn pcrf_ends_a_session() {
     assert_eq!(of(274).iter().map(|m| get(m, 268).unwrap()).collect::<Vec<_>>(), [5002u32.to_be_bytes(), 2001u32.to_be_bytes()]);
     assert_eq!(get(&end, 263), get(of(265)[0], 263));
     assert_eq!(get(&end, 295).unwrap(), 4u32.to_be_bytes());
+    // bandwidth both ways: 128 kbit/s for sound; for video twice what our SDP lets a phone send
+    // (960 kbit/s), as a phone at its limit fills a bearer of just that and pauses its video
+    let media: Vec<Vec<u8>> = avps(of(265)[0]).into_iter().filter(|a| a.0 == 517).map(|a| a.2).collect();
+    let bw = |m: &[u8]| (get(m, 520).unwrap(), get(m, 515).unwrap(), get(m, 516).unwrap());
+    assert_eq!(bw(&media[0]), (0u32.to_be_bytes().to_vec(), 128_000u32.to_be_bytes().to_vec(), 128_000u32.to_be_bytes().to_vec()));
+    assert_eq!(bw(&media[1]), (1u32.to_be_bytes().to_vec(), 2_000_000u32.to_be_bytes().to_vec(), 2_000_000u32.to_be_bytes().to_vec()));
 }
 
 #[test]
@@ -439,9 +446,11 @@ fn volte_off() {
     assert_eq!(p.register(&mut lab).code(), 403, "over LTE");
 }
 
-/// On LTE too, a packet bigger than 1280 bytes gets a Packet Too Big back, through the UPF.
+/// On LTE a packet bigger than our tunnels' 1280 bytes gets no Packet Too Big: LTE's MTU is the
+/// SMF's, and a phone that heeded one would split its call video, which Open5GS's UPF drops
+/// (see big_video_from_lte).
 #[test]
-fn packet_too_big_on_lte() {
+fn no_packet_too_big_on_lte() {
     let (mut lab, sims, _) = lab(&["1001"]);
     let mut p = Phone::new(&mut lab, &sims[0], 1, "1001", Style::default());
     move_to_lte(&mut lab, &mut p);
@@ -455,7 +464,49 @@ fn packet_too_big_on_lte() {
     big.extend([b'x'; 1400]);
     lab.from_lte(&big);
     let back = lab.to_lte(me);
-    let too_big = back.iter().find(|q| q[6] == 58 && q[40] == 2).expect("a Packet Too Big");
-    assert_eq!((too_big.len(), &too_big[8..24]), (1280, &pcscf.octets()[..]));
-    assert_eq!(too_big[44..48], 1280u32.to_be_bytes());
+    assert!(!back.iter().any(|q| q[6] == 58 && q[40] == 2), "no Packet Too Big");
+}
+
+/// Where an SDP wants video: its address and m=video port.
+fn video_target(m: &ue::ims::Sip) -> (std::net::Ipv6Addr, u16) {
+    let s = String::from_utf8(m.body.clone()).unwrap();
+    let a = s.lines().find_map(|l| l.strip_prefix("c=IN IP6 ")).unwrap().parse().unwrap();
+    let p = s.lines().find_map(|l| l.strip_prefix("m=video ")).unwrap().split(' ').next().unwrap().parse().unwrap();
+    (a, p)
+}
+
+/// A phone on LTE sends video in packets as big as its network allows (the SMF's MTU, 1450
+/// here): they reach the other phone, split to fit its tunnel, and the LTE phone gets no Packet
+/// Too Big. Heeding one, a phone would split its video, and Open5GS's UPF drops all but the
+/// first piece of each on the call's bearer, as only that piece has the ports its filter wants.
+#[test]
+fn big_video_from_lte() {
+    let (mut lab, sims, _) = lab(&["1001", "1002"]);
+    let [sa, sb] = styles();
+    let mut a = Phone::ready(&mut lab, &sims[0], 1, "1001", sa);
+    let mut b = Phone::ready(&mut lab, &sims[1], 2, "1002", sb);
+    let (mut da, _) = talk(&mut lab, &mut a, &mut b, "tel:1002");
+    move_to_lte(&mut lab, &mut a);
+    let video = |port: u16| format!("m=video {port} RTP/AVP 103\r\na=rtpmap:103 H264/90000\r\na=fmtp:103 packetization-mode=1\r\na=sendrecv\r\n");
+    let offer = ue::call::sdp(a.me(), 5000, "") + &video(5002);
+    let head = format!("{SDP}Contact: {}\r\n", a.contact());
+    da.send(&mut lab, &mut a, "INVITE", &head, offer.as_bytes());
+    let m = b.next(&mut lab);
+    let to_a = video_target(&m);
+    let answer = ue::call::sdp(b.me(), 6000, "") + &video(6002);
+    b.respond(&mut lab, &m, 200, "OK", SDP, answer.as_bytes());
+    let to_b = video_target(&a.next(&mut lab));
+    da.send(&mut lab, &mut a, "ACK", "", &[]);
+    assert_eq!(b.next(&mut lab).method(), "ACK");
+    let rtp = |seq: u8, n: usize| [&[0x80, 103, 0, seq, 0, 0, 0, 0, 0, 0, 0, 7, 0x7c, 0x85][..], &vec![seq; n]].concat();
+    for seq in 0..3 {
+        a.send_rtp(&mut lab, 5002, to_b, &rtp(seq, 1330)); // 1400 bytes in all, whole on LTE
+        b.send_rtp(&mut lab, 6002, to_a, &rtp(seq, 600));
+    }
+    a.pump(&mut lab);
+    b.pump(&mut lab);
+    assert!(a.too_big.is_empty(), "{:?}", a.too_big);
+    let got: Vec<&Vec<u8>> = b.rtp.iter().filter(|r| r.1 == 6002).map(|r| &r.2).collect();
+    assert_eq!(got, (0..3).map(|s| rtp(s, 1330)).collect::<Vec<_>>().iter().collect::<Vec<_>>(), "a's video reached b whole");
+    assert_eq!(a.rtp.iter().filter(|r| r.1 == 5002).count(), 3, "and b's reached a");
 }

@@ -55,6 +55,7 @@ impl Core {
             ims.capture(c);
         }
         ims.lte = cfg.open5gs.is_some();
+        ims.video_bearer = cfg.open5gs.as_ref().is_none_or(|o| o.video_bearer);
         ims.tcp_only = cfg.sip_transport == crate::config::SipTransport::Tcp;
         Core {
             ike: Ike::new(id, Network { dns: a, pcscf: a }),
@@ -99,7 +100,13 @@ impl Core {
         let known = self.s2b.is_some()
             || packet.get(8..16).is_some_and(|p| self.radius.as_ref().is_some_and(|r| r.owner(p).is_some()));
         if known {
-            self.ims.net.receive(now, packet);
+            // in Open5GS mode our own tunnels' phones come this way too, through the UPF
+            let lte = self.s2b.is_some() && packet.get(8..16).is_some_and(|p| !self.ike.has(p));
+            if lte {
+                self.ims.net.receive_lte(now, packet);
+            } else {
+                self.ims.net.receive(now, packet);
+            }
             self.work(now);
         }
     }

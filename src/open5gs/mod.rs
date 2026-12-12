@@ -30,6 +30,9 @@ pub struct Settings {
     pub apn: String,
     /// Network interface to create.
     pub tun: String,
+    /// Ask the PCRF for a bearer for video (QCI 2), as for sound (QCI 1). Off, video goes on the
+    /// IMS APN's default bearer: for eNBs that lose bursts of video on a QCI 2 bearer.
+    pub video_bearer: bool,
 }
 
 impl Default for Settings {
@@ -45,6 +48,7 @@ impl Default for Settings {
             realm: "localdomain".into(),
             apn: "ims".into(),
             tun: "easyims0".into(),
+            video_bearer: true,
         }
     }
 }
@@ -147,14 +151,17 @@ pub struct Pcrf {
     peer: Peer,
     relay: Ipv6Addr,
     sessions: HashMap<(String, usize), (String, Vec<Flow>)>,
+    /// Answers to come, for the log: what was asked, and since when.
+    asked: Vec<(String, std::time::Instant, std::sync::mpsc::Receiver<dia::Message>)>,
 }
 
 impl Pcrf {
     pub fn connect(addr: SocketAddr, id: Identity, relay: Ipv6Addr) -> Pcrf {
-        Pcrf { peer: Peer::start("the PCRF", addr, id, &[dia::RX]), relay, sessions: HashMap::new() }
+        Pcrf { peer: Peer::start("the PCRF", addr, id, &[dia::RX]), relay, sessions: HashMap::new(), asked: vec![] }
     }
 
-    /// Nobody waits for the answers: a call without reserved capacity is still a call.
+    /// Nobody waits for the answers: a call without reserved capacity is still a call. They're
+    /// logged when they come (`poll`): a phone on LTE may not send what has no bearer.
     pub fn handle(&mut self, q: Qos) {
         match q {
             Qos::Set { call, side, ue, flows } => {
@@ -167,7 +174,10 @@ impl Pcrf {
                 for (i, f) in flows.iter().enumerate() {
                     more.extend(media(i as u32 + 1, f, ue, self.relay));
                 }
-                self.peer.send(dia::RX, 265, &s.0, &more);
+                let what = flows.iter().map(|f| if f.video { "video" } else { "sound" }).collect::<Vec<_>>().join(" and ");
+                if let Some(rx) = self.peer.send(dia::RX, 265, &s.0, &more) {
+                    self.asked.push((format!("{what} for {ue}"), std::time::Instant::now(), rx));
+                }
             }
             Qos::End { call } => {
                 for side in 0..2 {
@@ -184,8 +194,22 @@ impl Pcrf {
         self.peer.send(dia::RX, 275, session, &avp32(295, 0, cause));
     }
 
-    /// Ends sessions that the PCRF wants ended. Their calls go on.
+    /// Ends sessions that the PCRF wants ended. Their calls go on. Logs its answers.
     pub fn poll(&mut self) {
+        self.asked.retain(|(what, since, rx)| match rx.try_recv() {
+            Ok(m) => {
+                match dia::result(&m.avps) {
+                    2001 => log!("open5gs: the PCRF set up QoS: {what}"),
+                    code => log!("open5gs: the PCRF refused QoS ({code}): {what}"),
+                }
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) if since.elapsed() < std::time::Duration::from_secs(10) => true,
+            _ => {
+                log!("open5gs: no answer from the PCRF: {what}");
+                false
+            }
+        });
         for session in self.peer.take_aborted() {
             self.sessions.retain(|_, s| s.0 != session);
             self.end(&session, 4); // administrative
@@ -196,7 +220,10 @@ impl Pcrf {
 /// Media-Component-Description (TS 29.214).
 fn media(n: u32, f: &Flow, ue: Ipv6Addr, relay: Ipv6Addr) -> Vec<u8> {
     let g = VENDOR_3GPP;
-    let bits = if f.video { 1_000_000 } else { 128_000 };
+    // Video: twice the 960 kbit/s that our SDP allows (b=AS). A phone at its b=AS, with IP
+    // headers, fills a 1 Mbit/s bearer: the eNB then holds its uplink back and the phone pauses
+    // its video (a Xiaomi stopped 5 s into a call at 1.04 Mbit/s).
+    let bits = if f.video { 2_000_000 } else { 128_000 };
     let sub = |n: u32, (phone, ours): (u16, u16), rtcp: bool| {
         let mut s = avp32(509, g, n);
         s.extend(avp(507, g, format!("permit out 17 from {relay} {ours} to {ue} {phone}").as_bytes()));

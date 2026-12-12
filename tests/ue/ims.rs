@@ -120,6 +120,8 @@ pub struct Phone {
     /// RTP received: (source port, destination port, data).
     pub rtp: VecDeque<(u16, u16, Vec<u8>)>,
     frags: HashMap<[u8; 4], Vec<(usize, bool, Vec<u8>)>>,
+    /// Packet Too Big messages we got: the MTU, and the UDP ports of the packet they quote.
+    pub too_big: Vec<(u32, u16, u16)>,
     cseq: u32,
     pub call_id: String,
     pub associated: String,
@@ -194,7 +196,7 @@ impl Phone {
         iface.routes_mut().add_default_ipv6_route(t.address).unwrap();
         let tcp = Tcp { dev, iface, socks: SocketSet::new(vec![]), client: None, listener: None, buf: HashMap::new() };
         Phone {
-            t, n, number: number.into(), style, inner: vec![], tcp, got: VecDeque::new(), rtp: VecDeque::new(), frags: HashMap::new(),
+            t, n, number: number.into(), style, inner: vec![], tcp, got: VecDeque::new(), rtp: VecDeque::new(), frags: HashMap::new(), too_big: vec![],
             cseq: 0, call_id: super::ike::rnd(8).iter().map(|b| format!("{b:02x}")).collect(), associated: String::new(),
             service_route: String::new(), lose: 0, lte: false, no_new_connections: false, same_ports: false, evil: false,
         }
@@ -273,7 +275,8 @@ impl Phone {
 
     pub fn send_ip(&mut self, lab: &mut Lab, packet: &[u8]) {
         let mut parts = vec![packet.to_vec()];
-        if packet.len() > 1280 {
+        // the tunnel's MTU, or on LTE the network's (the SMF's mtu)
+        if packet.len() > if self.lte { 1450 } else { 1280 } {
             let id = rnd(4);
             let n = packet[40..].len().div_ceil(1200);
             parts = packet[40..].chunks(1200).enumerate().map(|(i, c)| {
@@ -347,6 +350,13 @@ impl Phone {
         assert!(p.len() <= 1280, "an inner packet of {} bytes", p.len());
         if p[6] == 58 && p.get(40) == Some(&134) {
             return; // a Router Advertisement: only the MTU, which we keep to anyway
+        }
+        if p[6] == 58 && p.get(40) == Some(&2) && p.len() >= 40 + 8 + 48 {
+            assert_eq!(csum(&Ipv6Addr::from(<[u8; 16]>::try_from(&p[8..24]).unwrap()), &self.t.address, 58, &p[40..]), 0, "checksum");
+            let mtu = u32::from_be_bytes(p[44..48].try_into().unwrap());
+            let q = &p[48..];
+            self.too_big.push((mtu, u16::from_be_bytes([q[40], q[41]]), u16::from_be_bytes([q[42], q[43]])));
+            return;
         }
         assert_eq!(u16::from_be_bytes([p[4], p[5]]) as usize, p.len() - 40);
         assert_eq!(p[8..24], self.t.pcscf().octets());

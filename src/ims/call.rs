@@ -63,6 +63,64 @@ struct Stream {
     /// Where each side wants RTP and RTCP.
     rtp: [Option<(Ipv6Addr, u16)>; 2],
     rtcp: [Option<(Ipv6Addr, u16)>; 2],
+    /// What each side sent, for the log.
+    sent: [Sent; 2],
+}
+
+/// Counts of what a phone sent on one stream.
+#[derive(Default, Clone)]
+struct Sent {
+    rtp: u64,
+    bytes: u64,
+    /// H.264 keyframe starts (an SPS, or the first piece of an IDR slice).
+    keys: u64,
+    rtcp: u64,
+    /// RTCP sender reports, and keyframe requests (PLI, FIR).
+    reports: u64,
+    asks: u64,
+}
+
+impl Sent {
+    fn count(&mut self, rtcp: bool, d: &[u8]) {
+        if rtcp {
+            self.rtcp += 1;
+            let mut i = 0;
+            while i + 4 <= d.len() && d[i] >> 6 == 2 {
+                match (d[i + 1], d[i] & 31) {
+                    (200, _) => self.reports += 1,
+                    (206, 1 | 4) => self.asks += 1,
+                    _ => {}
+                }
+                i += 4 + u16::from_be_bytes([d[i + 2], d[i + 3]]) as usize * 4;
+            }
+            return;
+        }
+        self.rtp += 1;
+        self.bytes += d.len() as u64;
+        if d.len() < 13 {
+            return;
+        }
+        let mut at = 12 + (d[0] & 15) as usize * 4;
+        if d[0] & 0x10 != 0 && d.len() >= at + 4 {
+            at += 4 + u16::from_be_bytes([d[at + 2], d[at + 3]]) as usize * 4;
+        }
+        let key = match d.get(at..).unwrap_or(&[]) {
+            [b, ..] if b & 0x1f == 7 => true,
+            [b, rest @ ..] if b & 0x1f == 24 => rest.get(2).is_some_and(|n| n & 0x1f == 7 || n & 0x1f == 5),
+            [b, h, ..] if b & 0x1f == 28 => h & 0x80 != 0 && h & 0x1f == 5,
+            _ => false,
+        };
+        self.keys += key as u64;
+    }
+
+    fn describe(&self, video: bool) -> String {
+        if self.rtp == 0 && self.rtcp == 0 {
+            return "nothing".into();
+        }
+        let keys = if video { format!(", {} keyframes", self.keys) } else { String::new() };
+        let asks = if video { format!(", {} keyframe requests", self.asks) } else { String::new() };
+        format!("{} packets ({} KB){keys}; RTCP {} ({} sender reports{asks})", self.rtp, self.bytes / 1024, self.rtcp, self.reports)
+    }
 }
 
 pub struct Call {
@@ -593,6 +651,16 @@ impl Ims {
                     self.note(&side.imsi, "call ended", &other, &detail);
                 }
             }
+            // what each phone sent: enough to tell a silent phone from one we didn't pass on
+            let name = |i: usize| self.number_of(&c.sides[i].imsi).unwrap_or_default();
+            for s in c.streams.iter().filter(|s| s.port[0] != 0 || s.port[1] != 0) {
+                let kind = if s.video { "video" } else { "sound" };
+                for side in 0..2 {
+                    if c.sides[side].peer.is_none() {
+                        log!("ims: {kind} {} -> {}: {}", name(side), name(1 - side), s.sent[side].describe(s.video));
+                    }
+                }
+            }
         }
         c
     }
@@ -603,7 +671,7 @@ impl Ims {
         for side in 0..2 {
             let mut flows = vec![];
             let mut ue = None;
-            for s in &c.streams {
+            for s in c.streams.iter().filter(|s| !s.video || self.video_bearer) {
                 let (Some(rtp), Some(rtcp), Some(_)) = (s.rtp[side], s.rtcp[side], s.rtp[1 - side]) else { continue };
                 ue = Some(rtp.0);
                 flows.push(Flow { video: s.video, rtp: (rtp.1, s.port[side]), rtcp: (rtcp.1, s.port[side] + 1) });
@@ -737,14 +805,24 @@ impl Ims {
     /// Passes on a media packet.
     pub(super) fn media(&mut self, now: Time, from: (Ipv6Addr, u16), port: u16, data: &[u8]) {
         let base = port & !1;
+        let mut started = None;
         for (id, c) in self.calls.iter_mut() {
-            for (k, s) in c.streams.iter().enumerate() {
+            for (k, s) in c.streams.iter_mut().enumerate() {
                 let Some(side) = s.port.iter().position(|p| *p == base) else { continue };
                 let phone = self.regs.get(&c.sides[side].imsi).map(|r| prefix_of(&r.peer.0));
                 if phone != Some(prefix_of(&from.0)) {
                     return;
                 }
                 c.seen = now;
+                if port == base && s.sent[side].rtp == 0 {
+                    started = Some((c.sides[side].imsi.clone(), c.sides[1 - side].imsi.clone(), s.video));
+                }
+                s.sent[side].count(port != base, data);
+                if let Some((from, to, video)) = started.take() {
+                    let name = |imsi: &str| self.regs.get(imsi).map(|r| r.number.clone()).unwrap_or_default();
+                    log!("ims: {} {} -> {} started", if video { "video" } else { "sound" }, name(&from), name(&to));
+                }
+                let s = &c.streams[k];
                 if let Some(peer) = &c.sides[1 - side].peer {
                     let m = crate::cluster::media(crate::cluster::call_key(id), k as u8, port != base, data);
                     self.media_out.push_back((peer.clone(), m));

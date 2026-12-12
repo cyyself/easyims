@@ -99,6 +99,8 @@ pub struct Ims {
     log_sip: bool,
     /// Phones also arrive over LTE, where we can't see whether they're connected.
     pub lte: bool,
+    /// Ask for a video bearer as well as a sound one (Open5GS's `video_bearer`).
+    pub video_bearer: bool,
     /// Phones are to send SIP over TCP, and we send to them over TCP (sip_transport = "tcp").
     pub tcp_only: bool,
     /// Capacity that calls need.
@@ -163,6 +165,7 @@ impl Ims {
             addr,
             log_sip,
             lte: false,
+            video_bearer: true,
             tcp_only: false,
             qos: Default::default(),
             net: Net::new(addr),

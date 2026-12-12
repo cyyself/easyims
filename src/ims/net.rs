@@ -286,9 +286,22 @@ impl Net {
 
     // ---- packets ----
 
-    /// An IPv6 packet from a phone. Its source has been checked.
+    /// An IPv6 packet from a phone in one of our tunnels, whose MTU is ip::MTU. Its source has
+    /// been checked.
     pub fn receive(&mut self, now: Time, packet: Vec<u8>) {
-        let to_us = packet.get(24..40) == Some(&self.server.octets()[..]);
+        self.receive_from(now, packet, true);
+    }
+
+    /// An IPv6 packet from a phone on LTE, through the UPF. Its network's MTU is its own (the
+    /// SMF's), so it gets no Packet Too Big: a phone that heeded one would split its video, and
+    /// the UPF drops all but the first piece of each, which alone carry the ports that the
+    /// call's bearer filter wants.
+    pub fn receive_lte(&mut self, now: Time, packet: Vec<u8>) {
+        self.receive_from(now, packet, false);
+    }
+
+    fn receive_from(&mut self, now: Time, packet: Vec<u8>, tunnel: bool) {
+        let to_us = tunnel && packet.get(24..40) == Some(&self.server.octets()[..]);
         if to_us && packet.len() > ip::MTU {
             self.too_big(now, &packet, ip::packet_too_big);
         } else if to_us && ip::lost_first_fragment(&packet).is_some_and(|k| !self.reassembler.has_any(k)) {
