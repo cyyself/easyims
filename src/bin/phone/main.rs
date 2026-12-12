@@ -19,7 +19,9 @@ const HELP: &str = "easyims-phone - a Wi-Fi Calling phone with a virtual SIM
       --imsi IMSI --ki KI --opc OPC     the SIM (Ki and OPc: 32 hex digits)
       --der FILE                        or the SIM of an eSIM profile package,
                                         such as easyims sim esim writes
-      --epdg HOST                       the ePDG's name or address
+      --epdg HOST                       the ePDG's name or address; without one,
+                                        epdg.epc.mnc<MNC>.mcc<MCC>.pub.3gppnetwork.org
+                                        from the IMSI, as phones look it up
       --ike-port N --natt-port N        if not 500 and 4500
       --mnc-len 2|3 --smsc NUMBER
       --port N                          the page's port on 127.0.0.1

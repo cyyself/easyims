@@ -89,6 +89,8 @@ pub struct Visible {
     pub smsc: String,
     pub has_keys: bool,
     pub video_size: String,
+    /// The ePDG used when none is set: the home network's, by name.
+    pub epdg_home: String,
 }
 
 pub struct State {
@@ -129,7 +131,7 @@ impl State {
             "registered": self.registered,
             "number": self.number,
             "configured": s.problem().is_none(),
-            "settings": Visible { imsi: s.imsi.clone(), epdg: s.epdg.clone(), ike_port: s.ike_port, natt_port: s.natt_port, mnc_len: s.mnc_len, smsc: s.smsc.clone(), has_keys: !s.ki.is_empty(), video_size: s.video_size.clone() },
+            "settings": Visible { imsi: s.imsi.clone(), epdg: s.epdg.clone(), ike_port: s.ike_port, natt_port: s.natt_port, mnc_len: s.mnc_len, smsc: s.smsc.clone(), has_keys: !s.ki.is_empty(), video_size: s.video_size.clone(), epdg_home: Settings { epdg: String::new(), ..s.clone() }.epdg_host() },
             "call": self.call,
             "texts": self.history.texts,
             "unread": unread,
@@ -329,9 +331,10 @@ pub fn connect(shared: &Shared) {
     let (runner, imsi) = (s.runner, cfg.imsi.clone());
     let sh = shared.clone();
     let wake = move || sh.1.notify_all();
-    match runner::start(cfg, &s.settings.epdg, (s.settings.ike_port, s.settings.natt_port), wake) {
+    let epdg = s.settings.epdg_host();
+    match runner::start(cfg, &epdg, (s.settings.ike_port, s.settings.natt_port), wake) {
         Ok(h) => {
-            s.status = format!("connecting to {}", s.settings.epdg);
+            s.status = format!("connecting to {epdg}");
             s.commands = Some(h.commands.clone());
             s.media = Some((h.mic.clone(), h.speaker.clone()));
             s.video = Some((h.camera.clone(), h.screen.clone()));

@@ -743,6 +743,8 @@ function fillForm() {
   for (const k of ["imsi", "epdg", "ike_port", "natt_port", "smsc"]) form.elements[k].value = s[k];
   form.elements.mnc_len.value = String(s.mnc_len);
   form.elements.video_size.value = s.video_size || "640x480";
+  form.elements.epdg.placeholder = s.epdg_home || "name or address";
+  $("epdg-home").textContent = s.epdg_home ? `Leave it empty for ${s.epdg_home}, the home network's by name (from the IMSI).` : "Leave it empty for the home network's: its name comes from the IMSI.";
   form.elements.ki.placeholder = s.has_keys ? "Saved · type to replace" : "32 hex digits";
   form.elements.opc.placeholder = s.has_keys ? "Saved · type to replace" : "32 hex digits";
   formFilled = true;

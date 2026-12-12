@@ -34,6 +34,7 @@ Phone (sans-IO state machine)               src/phone/engine.rs   registration, 
 
 ## Behaviour
 
+- **ePDG:** as set, or, left empty, the home network's by name, as phones find it (TS 23.003 19.4.2.9): `epdg.epc.mnc<MNC>.mcc<MCC>.pub.3gppnetwork.org` from the IMSI, the MNC in three digits (`epdg.epc.mnc001.mcc001.pub.3gppnetwork.org` for 001/01). The name has to resolve to easyims: easyims prints the name it expects when it starts.
 - **Tunnel:** IKEv2 with EAP-AKA, DH group 19 first (14 and 31 if asked), AES-CBC with HMAC-SHA1/SHA-256, RFC 7383 fragments. NAT-T keepalives every 20 s; a DPD of our own when the ePDG has been silent for 2 minutes. If the tunnel fails, it reconnects with backoff: 2 s, doubling to 5 minutes.
 - **Trust:** the ePDG proves itself through EAP-AKA (the MSK-based AUTH), like any phone with a lab SIM. Its certificate is not checked against a CA; that is fine for a lab and wrong for anything else.
 - **Registration:** IMS-AKA (AKAv1-MD5) with sec-agree (hmac-sha-1-96 with aes-cbc or null). Refreshed at half the granted time; a 401 starts a new challenge and new inner SAs. The phone number comes from P-Associated-URI.

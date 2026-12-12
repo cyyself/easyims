@@ -12,7 +12,7 @@ pub struct Settings {
     pub imsi: String,
     pub ki: String,
     pub opc: String,
-    /// The ePDG: a name or address.
+    /// The ePDG: a name or address. Empty: the home network's, by name (epdg_host).
     pub epdg: String,
     /// Its IKE and NAT-T ports: 500 and 4500 unless a lab moved them.
     pub ike_port: u16,
@@ -55,9 +55,6 @@ impl Settings {
         if !hex16(&self.opc) {
             return Some("OPc must be 32 hex digits");
         }
-        if self.epdg.trim().is_empty() {
-            return Some("the ePDG address is missing");
-        }
         if self.mnc_len != 2 && self.mnc_len != 3 {
             return Some("the MNC has 2 or 3 digits");
         }
@@ -75,6 +72,23 @@ impl Settings {
         let c = self.smsc.trim();
         let c = c.strip_prefix('+').unwrap_or(c);
         if c.is_empty() || c == "10000" { crate::config::SMS_CENTRE.into() } else { c.into() }
+    }
+
+    /// The ePDG to connect to: as set, or else the name every phone uses for its home network's
+    /// (TS 23.003 19.4.2.9), from the IMSI: epdg.epc.mnc<MNC>.mcc<MCC>.pub.3gppnetwork.org, the
+    /// MNC in three digits. Empty without an IMSI to build it from.
+    pub fn epdg_host(&self) -> String {
+        let set = self.epdg.trim();
+        if !set.is_empty() {
+            return set.into();
+        }
+        let l = if self.mnc_len == 3 { 3 } else { 2 };
+        match (self.imsi.get(..3), self.imsi.get(3..3 + l)) {
+            (Some(mcc), Some(mnc)) if self.imsi.bytes().all(|b| b.is_ascii_digit()) => {
+                format!("epdg.epc.mnc{mnc:0>3}.mcc{mcc}.pub.3gppnetwork.org")
+            }
+            _ => String::new(),
+        }
     }
 
     pub fn config(&self) -> Option<Config> {
@@ -138,6 +152,14 @@ mod tests {
         let mut s = Settings::new();
         (s.imsi, s.ki, s.opc, s.epdg) = ("001010000000001".into(), "00".repeat(16), "11".repeat(16), "epdg.example".into());
         assert!(s.problem().is_none());
+        assert_eq!(s.epdg_host(), "epdg.example");
+        // without one, the home network's by name: the MNC in three digits
+        let mut home = s.clone();
+        home.epdg = " ".into();
+        assert!(home.problem().is_none());
+        assert_eq!(home.epdg_host(), "epdg.epc.mnc001.mcc001.pub.3gppnetwork.org");
+        (home.imsi, home.mnc_len) = ("310260123456789".into(), 3);
+        assert_eq!(home.epdg_host(), "epdg.epc.mnc260.mcc310.pub.3gppnetwork.org");
         let mut sqn = [0; 32];
         sqn[1] = 33;
         s.set_sqn(&sqn);
