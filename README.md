@@ -129,6 +129,7 @@ After restarting the server, turn airplane mode on and off on each phone.
 
 ### Related Projects
 
+- [Carrier Lab](https://3gpp.cyyself.name/)
 - [Easy ePDG DNS](https://github.com/cyyself/easyepdg-dns)
 - [esp32-euicc](https://github.com/cyyself/esp32-euicc)
 - [freersp](https://github.com/cyyself/freersp)
