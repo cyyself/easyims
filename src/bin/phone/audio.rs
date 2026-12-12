@@ -33,7 +33,7 @@ pub fn serve(mut s: TcpStream, key: &str, shared: Shared) {
     let sh = shared.clone();
     // the microphone: frames from the page, to the call
     let mic = std::thread::spawn(move || {
-        while let Some((op, data)) = read_frame(&mut reader) {
+        while let Some((op, data)) = read_frame(&mut reader, 4096) {
             match op {
                 2 => {
                     let Some(f) = frame(&data) else { continue };
@@ -89,8 +89,8 @@ fn frame(data: &[u8]) -> Option<[i16; FRAME]> {
 }
 
 /// One message from the browser: opcode and payload. None when it's gone, or sends what a
-/// browser wouldn't (unmasked, fragmented or big frames).
-fn read_frame(r: &mut impl Read) -> Option<(u8, Vec<u8>)> {
+/// browser wouldn't (unmasked or fragmented frames), or more than `max` bytes.
+pub fn read_frame(r: &mut impl Read, max: usize) -> Option<(u8, Vec<u8>)> {
     let mut h = [0u8; 2];
     r.read_exact(&mut h).ok()?;
     let len = match h[1] & 0x7f {
@@ -99,10 +99,14 @@ fn read_frame(r: &mut impl Read) -> Option<(u8, Vec<u8>)> {
             r.read_exact(&mut b).ok()?;
             u16::from_be_bytes(b) as usize
         }
-        127 => return None,
+        127 => {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b).ok()?;
+            usize::try_from(u64::from_be_bytes(b)).ok()?
+        }
         n => n as usize,
     };
-    if h[0] & 0x80 == 0 || h[1] & 0x80 == 0 || len > 4096 {
+    if h[0] & 0x80 == 0 || h[1] & 0x80 == 0 || len > max {
         return None;
     }
     let mut mask = [0u8; 4];
@@ -115,13 +119,16 @@ fn read_frame(r: &mut impl Read) -> Option<(u8, Vec<u8>)> {
     Some((h[0] & 15, data))
 }
 
-fn write_frame(w: &mut impl Write, op: u8, data: &[u8]) -> std::io::Result<()> {
+pub fn write_frame(w: &mut impl Write, op: u8, data: &[u8]) -> std::io::Result<()> {
     let mut f = vec![0x80 | op];
     if data.len() < 126 {
         f.push(data.len() as u8);
-    } else {
+    } else if data.len() <= 0xffff {
         f.push(126);
         f.extend((data.len() as u16).to_be_bytes());
+    } else {
+        f.push(127);
+        f.extend((data.len() as u64).to_be_bytes());
     }
     f.extend(data);
     w.write_all(&f)
@@ -146,22 +153,33 @@ mod tests {
         wire.extend((samples.len() as u16).to_be_bytes());
         wire.extend(mask);
         wire.extend(samples.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
-        let (op, data) = read_frame(&mut &wire[..]).unwrap();
+        let (op, data) = read_frame(&mut &wire[..], 4096).unwrap();
         assert_eq!(op, 2);
         assert_eq!(frame(&data).unwrap()[5], 15);
         // unmasked, too big, or cut short: refused
         let mut plain = vec![0x82, 126];
         plain.extend((samples.len() as u16).to_be_bytes());
         plain.extend(&samples);
-        assert!(read_frame(&mut &plain[..]).is_none());
-        assert!(read_frame(&mut &[0x82u8, 0xff, 0, 0, 0, 0, 0, 0, 0, 1][..]).is_none());
+        assert!(read_frame(&mut &plain[..], 4096).is_none());
+        assert!(read_frame(&mut &[0x82u8, 0xff, 0, 0, 0, 0, 0, 0, 0x10, 1][..], 4096).is_none());
+        assert!(read_frame(&mut &wire[..], 100).is_none());
         for n in 0..wire.len() {
-            assert!(read_frame(&mut &wire[..n]).is_none());
+            assert!(read_frame(&mut &wire[..n], 4096).is_none());
         }
         assert!(frame(&[0; 10]).is_none());
         // and what we send
         let mut out = vec![];
         write_frame(&mut out, 2, &samples).unwrap();
         assert_eq!((out[0], out[1], out.len()), (0x82, 126, 4 + samples.len()));
+        // a big picture: 64-bit length, both ways
+        let big = vec![7u8; 70000];
+        let mut out = vec![];
+        write_frame(&mut out, 2, &big).unwrap();
+        assert_eq!((out[1], out.len()), (127, 10 + big.len()));
+        let mut wire = vec![0x82, 0x80 | 127];
+        wire.extend((big.len() as u64).to_be_bytes());
+        wire.extend([0; 4]);
+        wire.extend(&big);
+        assert_eq!(read_frame(&mut &wire[..], 1 << 20).unwrap().1, big);
     }
 }

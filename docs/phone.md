@@ -8,7 +8,7 @@ A desktop Wi-Fi Calling phone for Windows, macOS and Linux. You give it a virtua
 browser page (127.0.0.1)  +  command line   src/bin/phone/web/, main.rs
    |  JSON API, long polling
 web server, call sound, history             src/bin/phone/
-   |  commands, events, 20 ms frames
+   |  commands, events, 20 ms frames, H.264 pictures
 runner thread                               src/phone/runner.rs   UDP socket, clock
    |  datagrams, time
 Phone (sans-IO state machine)               src/phone/engine.rs   registration, calls, texts
@@ -16,6 +16,7 @@ Phone (sans-IO state machine)               src/phone/engine.rs   registration, 
    |- IKEv2 initiator + EAP-AKA                        ike.rs
    |- inner IPv6, TCP (smoltcp), sec-agree             net.rs
    |- SDP, RTP with AMR and AMR-WB (crate amr)         sdp.rs, rtp.rs
+   |- H.264 in RTP, keyframe requests                  video.rs
    '- SMS: RP, TP, GSM 7-bit and UCS-2                 sms.rs
 ```
 
@@ -39,8 +40,15 @@ Phone (sans-IO state machine)               src/phone/engine.rs   registration, 
 - **SIP transport:** UDP, or TCP for messages over 1300 bytes (RFC 3261 18.1.1); requests from the network are accepted on both.
 - **Calls:** one at a time; another incoming call is busy (486). PRACK for reliable provisional responses. As callee it supports preconditions (RFC 3312), because IMS phones often require them: on Wi-Fi our local resources are always ready. As caller it doesn't offer them. Re-INVITE and UPDATE get the same media. CANCEL and BYE both ways. In a call, **Mute** silences the microphone (packets still flow, so the call doesn't look dead), and **Keypad** sends 0-9, * and # as RFC 4733 telephone-events in place of speech, 100 ms each, when the other side offered telephone-event; typing digits does the same.
 - **Audio:** 20 ms frames, a jitter buffer of 60 ms that grows to 200 ms when packets are late, loss concealment by the codec. Microphone and speaker are the browser's: the page sends 20 ms frames of 16 kHz sound over a WebSocket and plays what comes back, resampled in an AudioWorklet. So the browser follows headsets and default devices changing mid-call, and cancels echo. A call has sound only while the phone's page is open; with it open in several tabs, the newest one has the sound. A call that starts without a click in the page (from the command line, say) may need a tap on **Tap here for sound**, since browsers play sound only after one.
+- **Video:** H.264 (RFC 6184, packetization-mode 1), one video stream beside the audio. The browser does the pictures: it takes the camera, encodes and decodes with WebCodecs, and swaps access units with the phone over a second WebSocket. The phone only cuts them into packets of at most 1100 bytes (well inside the tunnel's 1280) and puts theirs back together. It offers Constrained Baseline at level 3.0, and answers with no more than that, so the other phone sends at most 720x576; at 3.1 a Xiaomi (Snapdragon 8 Gen 2) sent 1280x720 at 30 fps, and its encoder jammed for good after 16 dropped camera frames, 20 to 60 s into each call. It sends within the level the other side asks for: 640x480 at 15 frames a second, less at lower levels. A lost packet means no pictures until the next keyframe, which it asks for with an RTCP PLI; when the other side asks (PLI or FIR) the page sends one, and one every 4 seconds anyway. It takes the 3GPP orientation extension (CVO) and turns their pictures upright.
+  - **Video calls:** **Video call** on the keypad offers video. An incoming video call can be answered with video or without; without, the video is refused, in the answer or, if an answer went early with preconditions, in a re-INVITE once the call is up.
+  - **In a call:** **Video** and **Stop video** turn our camera on and off with a re-INVITE (sending, or only receiving). On adds video to a voice call. When the other side adds video, its pictures are shown at once, but our camera stays off until **Video** is tapped.
+  - On the command line: `easyims-phone call NUMBER --video`, `answer --video`, `camera on|off`.
+  - **On the screen:** the other side's picture fills the window, letterboxed, with ours in a corner; in the top left, each side's size, frames a second and bit rate. After 4 seconds without the mouse, a touch or a key, the buttons and text fade out and only the video is left; any of those brings them back.
+  - **Picture size:** Settings, **Largest picture**: 640 × 480 (the usual), 1280 × 720 or 320 × 240. It's the most the other phone may send us (the H.264 level we offer and answer with: 3.0, 3.1 or 1.3) and the most we send. HD needs both phones to allow it, and some phones stall at HD (above).
+  - **How much video to take:** 960 kbit/s (`b=AS` in our SDP: the other phone sends no more). `video_kbps = 512` in `settings.toml`, with the phone stopped, asks for less, for a phone whose uplink can't keep up. `no_report_blocks = true` leaves the report blocks (what we receive: loss, jitter, timing) out of our RTCP, to see whether a phone reacts to them.
 - **Texts:** SMS over IP (TS 24.341): RP-DATA with SMS-SUBMIT, GSM 7-bit or UCS-2, long texts split and joined with concatenation headers. Incoming texts are acknowledged with RP-ACK after they are saved.
-- **Not supported:** emergency calls and numbers (refused before anything is sent), video, conference, supplementary services, MMS and RCS (they would need an MMSC and RCS support in easyims too).
+- **Not supported:** emergency calls and numbers (refused before anything is sent), video codecs other than H.264, conference, supplementary services, MMS and RCS (they would need an MMSC and RCS support in easyims too).
 
 ## Settings and secrets
 
@@ -54,7 +62,7 @@ Each phone named with `--phone NAME` has a folder of its own in `phones/NAME` un
 cargo build --release --features phone --bin easyims-phone
 ```
 
-No sound libraries are needed on any system: the browser asks for the microphone the first time a call starts.
+No sound or video libraries are needed on any system: the browser asks for the microphone the first time a call starts, and for the camera the first time it's to send video. Video needs a browser with WebCodecs and an H.264 encoder, such as a current Chrome, Edge, Safari or Firefox.
 
 `easyims-phone start --no-browser` starts it without opening a page, for starting at login.
 
@@ -68,10 +76,10 @@ Or take the SIM from an eSIM profile package, such as `easyims sim esim` writes:
 
 ## Testing
 
-- The engine against the easyims core in-process: register, call both ways, sound in both directions through AMR-WB and AMR, hang-ups, texts both ways (long and Unicode), lost packets, tunnel restart.
+- The engine against the easyims core in-process: register, call both ways, sound in both directions through AMR-WB and AMR, hang-ups, texts both ways (long and Unicode), lost packets, tunnel restart. Video calls: pictures both ways through the server's relay, keyframe requests, video added to a voice call and taken away, a video call answered without video (also after an early answer, against the test phone).
 - Against the test phone in `tests/ue/`, which behaves like an IMS phone: preconditions, PRACK, UPDATE, reliable 180 with an answer.
 - The real runner against a real easyims on localhost.
 - The codecs against vectors from the C reference.
 - Parsers (SIP, SDP, RTP, SMS, IKE) with random input: never panic.
 
-The page was checked in headless Chrome, light and dark, wide and narrow. Call sound was checked with headless Chrome's fake microphone: its beeps reached the other phone through the page's WebSocket, the network and the server. Hearing the other side in a real browser can only be tried by hand.
+The page was checked in headless Chrome, light and dark, wide and narrow. Call sound was checked with headless Chrome's fake microphone: its beeps reached the other phone through the page's WebSocket, the network and the server. Hearing the other side in a real browser can only be tried by hand. Video was checked the same way, with headless Chrome's fake camera on two phones' pages: a video call, the camera off and on again, and a voice call turned into a video call, each page showing the other's pictures.

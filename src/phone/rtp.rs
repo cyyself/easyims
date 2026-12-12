@@ -211,6 +211,8 @@ pub struct Stream {
     tone: Option<(u8, u32, u16)>,
     /// Frames of speech to send before the next tone.
     rest: u8,
+    /// Packets and payload bytes sent, for RTCP sender reports.
+    sent: (u32, u32),
 }
 
 /// A tone lasts 5 frames (100 ms); its end is sent 3 times; then 3 frames (60 ms) of speech.
@@ -240,12 +242,18 @@ impl Stream {
             codec, enc, dec, seq: u16::from_be_bytes([r[0], r[1]]), ts: u32::from_be_bytes(r[2..6].try_into().unwrap()),
             ssrc: u32::from_be_bytes(r[6..10].try_into().unwrap()), down_prev: 0, up_prev: 0, buffer: BTreeMap::new(),
             last_ts: None, play: None, depth: 3, received: 0, lost: 0,
-            keys: Default::default(), tone: None, rest: 0,
+            keys: Default::default(), tone: None, rest: 0, sent: (0, 0),
         }
     }
 
     fn samples(&self) -> u32 {
         if self.codec.wb { 320 } else { 160 }
+    }
+
+    /// What a sender report says (SSRC, the RTP time of now, packets and bytes sent), once
+    /// something has been sent.
+    pub fn report(&self) -> Option<(u32, u32, u32, u32)> {
+        (self.sent.0 > 0).then_some((self.ssrc, self.ts, self.sent.0, self.sent.1))
     }
 
     /// Queues a key's tone, sent in place of speech. False without telephone-event.
@@ -277,6 +285,7 @@ impl Stream {
         let payload = [event, if end { 0x80 } else { 0 } | 10, (duration >> 8) as u8, duration as u8];
         let p = build(pt, n == 1, self.seq, start, self.ssrc, &payload);
         self.seq = self.seq.wrapping_add(1);
+        self.sent = (self.sent.0.wrapping_add(1), self.sent.1.wrapping_add(payload.len() as u32));
         self.ts = self.ts.wrapping_add(samples);
         if n >= TONE + ENDS - 1 {
             (self.tone, self.rest) = (None, REST);
@@ -298,6 +307,7 @@ impl Stream {
         };
         let p = build(self.codec.pt, self.seq == 0, self.seq, self.ts, self.ssrc, &pack(self.codec.octet_align, self.codec.wb, ft, &bits));
         self.seq = self.seq.wrapping_add(1);
+        self.sent = (self.sent.0.wrapping_add(1), self.sent.1.wrapping_add((p.len() - 12) as u32));
         self.ts = self.ts.wrapping_add(self.samples());
         p
     }

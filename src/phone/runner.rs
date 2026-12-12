@@ -1,8 +1,9 @@
 //! Runs a phone on a real UDP socket and clock, in its own thread. The program around it
-//! sends commands and sound, and gets events and sound back.
+//! sends commands, sound and pictures, and gets events, sound and pictures back.
 
 use super::engine::{Config, Event, Phone};
 use super::rtp::FRAME;
+use super::video::Out;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -10,7 +11,13 @@ use std::time::{Duration, Instant};
 
 pub enum Command {
     Dial(String),
+    DialVideo(String),
     Answer,
+    AnswerVideo,
+    /// Our camera on or off in a call.
+    Camera(bool),
+    /// The page couldn't decode their pictures: ask for a keyframe.
+    KeyFrame,
     HangUp,
     /// A key pressed during a call: 0-9, * or #.
     Press(char),
@@ -37,6 +44,10 @@ pub struct Handle {
     pub mic: SyncSender<[i16; FRAME]>,
     /// 20 ms to play at 16 kHz, while in a call. Shared, so a sound thread can take it.
     pub speaker: Arc<Mutex<Receiver<[i16; FRAME]>>>,
+    /// Our camera's pictures: H.264 access units (Annex B) and when they were taken, in µs.
+    pub camera: SyncSender<(Vec<u8>, u64)>,
+    /// Their pictures to show, and requests for keyframes of ours.
+    pub screen: Arc<Mutex<Receiver<Out>>>,
     pub thread: std::thread::JoinHandle<()>,
 }
 
@@ -51,16 +62,22 @@ pub fn start(cfg: Config, epdg: &str, ports: (u16, u16), wake: impl Fn() + Send 
     let (rep_tx, rep_rx) = channel();
     let (mic_tx, mic_rx) = sync_channel(10);
     let (spk_tx, spk_rx) = sync_channel(10);
+    let (cam_tx, cam_rx) = sync_channel(30);
+    let (scr_tx, scr_rx) = sync_channel(60);
     let thread = std::thread::Builder::new().name("phone".into()).spawn(move || {
-        run(cfg, sock, addr, ports, cmd_rx, rep_tx, mic_rx, spk_tx, wake);
+        run(cfg, sock, addr, ports, cmd_rx, rep_tx, (mic_rx, spk_tx), (cam_rx, scr_tx), wake);
     }).map_err(|e| e.to_string())?;
-    Ok(Handle { commands: cmd_tx, reports: rep_rx, mic: mic_tx, speaker: Arc::new(Mutex::new(spk_rx)), thread })
+    Ok(Handle {
+        commands: cmd_tx, reports: rep_rx, mic: mic_tx, speaker: Arc::new(Mutex::new(spk_rx)), camera: cam_tx,
+        screen: Arc::new(Mutex::new(scr_rx)), thread,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run(
     cfg: Config, sock: UdpSocket, epdg: SocketAddr, ports: (u16, u16), commands: Receiver<Command>, reports: Sender<Report>,
-    mic: Receiver<[i16; FRAME]>, speaker: SyncSender<[i16; FRAME]>, wake: impl Fn(),
+    (mic, speaker): (Receiver<[i16; FRAME]>, SyncSender<[i16; FRAME]>), (camera, screen): (Receiver<(Vec<u8>, u64)>, SyncSender<Out>),
+    wake: impl Fn(),
 ) {
     let start = Instant::now();
     let now = || start.elapsed().as_millis() as u64;
@@ -68,6 +85,10 @@ fn run(
     let mut buf = vec![0u8; 65536];
     let mut next_frame = now();
     let mut quitting: Option<u64> = None;
+    // the page fell behind and pictures were dropped: none until a keyframe
+    let mut skipping = false;
+    // the last error sending to the ePDG, reported once
+    let mut send_error: Option<String> = None;
     let report = |r: Report| {
         let _ = reports.send(r);
         wake();
@@ -84,16 +105,23 @@ fn run(
         // commands
         loop {
             match commands.try_recv() {
-                Ok(Command::Dial(n)) => {
-                    if let Err(e) = p.dial(&n) {
+                Ok(c @ (Command::Dial(_) | Command::DialVideo(_))) => {
+                    let (Command::Dial(n) | Command::DialVideo(n)) = &c else { unreachable!() };
+                    if let Err(e) = p.dial_with(n, matches!(c, Command::DialVideo(_))) {
                         report(Report::Refused(e));
                     }
                 }
-                Ok(Command::Answer) => {
-                    if let Err(e) = p.answer() {
+                Ok(c @ (Command::Answer | Command::AnswerVideo)) => {
+                    if let Err(e) = p.answer_with(matches!(c, Command::AnswerVideo)) {
                         report(Report::Refused(e));
                     }
                 }
+                Ok(Command::Camera(on)) => {
+                    if let Err(e) = p.set_camera(on) {
+                        report(Report::Refused(e));
+                    }
+                }
+                Ok(Command::KeyFrame) => p.request_keyframe(),
                 Ok(Command::HangUp) => p.hang_up(),
                 Ok(Command::Press(k)) => {
                     if let Err(e) = p.press(k) {
@@ -127,9 +155,40 @@ fn run(
                 let _ = speaker.try_send(p.take_audio());
             }
         }
+        // pictures, as they come
+        while let Ok((au, micros)) = camera.try_recv() {
+            p.send_video(&au, micros);
+        }
+        while let Some(o) = p.take_video() {
+            if let Out::Frame { key, .. } = &o {
+                skipping &= !key;
+                if skipping {
+                    continue;
+                }
+            }
+            if screen.try_send(o).is_err() {
+                skipping = true;
+                p.request_keyframe();
+            }
+        }
         while let Some((port, d)) = p.take_output() {
             let to = SocketAddr::new(epdg.ip(), if port == 4500 { ports.1 } else { ports.0 });
-            let _ = sock.send_to(&d, to);
+            match sock.send_to(&d, to) {
+                Ok(_) => send_error = None,
+                Err(e) => {
+                    // say so once, not for every packet
+                    let why = e.to_string();
+                    if send_error.as_deref() != Some(why.as_str()) {
+                        let hint = if cfg!(target_os = "macos") && e.raw_os_error() == Some(libc::EHOSTUNREACH) {
+                            " (on macOS, the app it was started from may need Local Network permission: System Settings, Privacy & Security, Local Network)"
+                        } else {
+                            ""
+                        };
+                        report(Report::Event(Event::Status(format!("can't send to {to}: {why}{hint}"))));
+                        send_error = Some(why);
+                    }
+                }
+            }
         }
         while let Some(e) = p.events.pop_front() {
             report(Report::Event(e));

@@ -8,6 +8,7 @@ pub mod sdp;
 pub mod sim;
 pub mod sms;
 pub mod rtp;
+pub mod video;
 pub mod engine;
 pub mod runner;
 pub mod settings;

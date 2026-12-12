@@ -30,7 +30,7 @@
         <input id="number" class="number" inputmode="tel" autocomplete="off" placeholder="Enter a number" aria-label="Number">
         <div class="keys" id="keys"></div>
         <div class="dial-row">
-          <span></span>
+          <button class="round plain" id="video-call" title="Video call"><svg viewBox="0 0 24 24"><path d="M17 10.5V7a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-3.5l4 4v-11z"/></svg></button>
           <button class="round call" id="call" title="Call"><svg viewBox="0 0 24 24"><path d="M6.6 10.8a15.1 15.1 0 0 0 6.6 6.6l2.2-2.2a1 1 0 0 1 1-.25 11.4 11.4 0 0 0 3.6.6 1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.45.6 3.6a1 1 0 0 1-.25 1z"/></svg></button>
           <button class="round plain" id="back" title="Delete"><svg viewBox="0 0 24 24"><path d="M22 5H8l-6 7 6 7h14a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1zm-3.6 10.6-1.4 1.4-3-3-3 3-1.4-1.4 3-3-3-3L11 8.2l3 3 3-3 1.4 1.4-3 3z"/></svg></button>
         </div>
@@ -89,6 +89,17 @@
           </div>
           <label>SMS centre<input name="smsc" inputmode="numeric"></label>
         </div>
+        <div class="card">
+          <h2>Video calls</h2>
+          <label>Largest picture
+            <select name="video_size">
+              <option value="1280x720">1280 × 720 (HD)</option>
+              <option value="640x480">640 × 480</option>
+              <option value="320x240">320 × 240</option>
+            </select>
+          </label>
+          <p class="hint">The most the other phone may send us, and the most we send. Some phones stall at HD.</p>
+        </div>
         <div class="actions">
           <button class="primary">Save and connect</button>
           <button type="button" class="secondary" id="reconnect">Reconnect</button>
@@ -104,8 +115,13 @@
     <div class="avatar big" id="call-avatar"></div>
     <div class="call-number" id="call-number"></div>
     <div class="call-state" id="call-state"></div>
-    <div class="chip" id="call-codec" hidden></div>
+    <div class="chip" id="call-chip" hidden><div id="call-codec"></div><div class="stats" id="stats-them"></div><div class="stats" id="stats-us"></div></div>
     <div class="warn" id="call-audio" hidden></div>
+  </div>
+  <div class="stage" id="stage" hidden>
+    <canvas id="remote"></canvas>
+    <div class="stage-note" id="stage-note"></div>
+    <video id="self-view" muted playsinline autoplay hidden></video>
   </div>
   <div class="call-pad" id="call-pad" hidden>
     <div class="call-typed" id="call-typed"></div>
@@ -114,8 +130,10 @@
   <div class="call-tools" id="call-tools" hidden>
     <button class="tool" id="mute"><span class="disc"><svg viewBox="0 0 24 24"><path class="on" d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11z"/><path class="off" d="M19 11h-1.7c0 .74-.16 1.43-.43 2.05l1.23 1.23c.56-.98.9-2.09.9-3.28zm-4.02.17c0-.06.02-.11.02-.17V5c0-1.66-1.34-3-3-3S9 3.34 9 5v.18l5.98 5.99zM4.27 3 3 4.27l6.01 6.01V11c0 1.66 1.33 3 2.99 3 .22 0 .44-.03.65-.08l1.66 1.66c-.71.33-1.5.52-2.31.52-2.76 0-5.3-2.1-5.3-5.1H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c.91-.13 1.77-.45 2.54-.9L19.73 21 21 19.73 4.27 3z"/></svg></span><span id="mute-label">Mute</span></button>
     <button class="tool" id="pad"><span class="disc"><svg viewBox="0 0 24 24"><path d="M6 4a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM6 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM6 16a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"/></svg></span><span>Keypad</span></button>
+    <button class="tool" id="camera"><span class="disc"><span class="on"><svg viewBox="0 0 24 24"><path d="M17 10.5V7a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-3.5l4 4v-11z"/></svg></span><span class="off"><svg viewBox="0 0 24 24"><path d="M21 6.5l-4 4V7a1 1 0 0 0-1-1H9.8L21 17.2zM3.3 2 2 3.3 4.7 6H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h12c.2 0 .4-.1.5-.2l3.2 3.2 1.3-1.3z"/></svg></span></span><span id="camera-label">Camera</span></button>
   </div>
   <div class="call-actions">
+    <button class="round answer" id="answer-video" title="Answer with video" hidden><svg viewBox="0 0 24 24"><path d="M17 10.5V7a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-3.5l4 4v-11z"/></svg></button>
     <button class="round answer" id="answer" title="Answer"><svg viewBox="0 0 24 24"><path d="M6.6 10.8a15.1 15.1 0 0 0 6.6 6.6l2.2-2.2a1 1 0 0 1 1-.25 11.4 11.4 0 0 0 3.6.6 1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.45.6 3.6a1 1 0 0 1-.25 1z"/></svg></button>
     <button class="round hangup" id="hangup" title="Hang up"><svg viewBox="0 0 24 24"><path d="M12 9c-1.6 0-3.15.25-4.6.7v3.1a1 1 0 0 1-.56.9 11.5 11.5 0 0 0-2.66 1.85 1 1 0 0 1-1.4 0L.3 13.1a1 1 0 0 1 0-1.4A16.9 16.9 0 0 1 12 7c4.5 0 8.6 1.75 11.7 4.7a1 1 0 0 1 0 1.4l-2.5 2.45a1 1 0 0 1-1.4 0 11.3 11.3 0 0 0-2.66-1.85 1 1 0 0 1-.56-.9v-3.1A15 15 0 0 0 12 9z"/></svg></button>
   </div>

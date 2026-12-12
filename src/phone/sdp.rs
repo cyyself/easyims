@@ -1,5 +1,6 @@
-//! SDP offers and answers (RFC 3264) for one audio stream, with AMR-WB and AMR (RFC 4867),
-//! telephone-event, and the precondition attributes of RFC 3312 when the other side uses them.
+//! SDP offers and answers (RFC 3264): one audio stream, with AMR-WB and AMR (RFC 4867) and
+//! telephone-event, and optionally one H.264 video stream (RFC 6184); with the precondition
+//! attributes of RFC 3312 when the other side uses them.
 
 use std::net::{IpAddr, Ipv6Addr};
 
@@ -25,7 +26,48 @@ impl Codec {
     }
 }
 
-/// One media description of someone else's SDP.
+/// An m= line as it was offered: answers keep every one, in order (RFC 3264 6).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Line {
+    pub kind: String,
+    pub proto: String,
+    /// Its first format, for refusing it.
+    pub fmt: String,
+}
+
+/// H.264 video (RFC 6184) as both sides agreed. Only non-interleaved mode
+/// (packetization-mode=1): the browser's encoder can't keep NAL units to a packet's size.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoCodec {
+    pub pt: u8,
+    /// Their fmtp without sprop-* (those describe their stream, not ours), echoed in answers.
+    pub fmtp: String,
+    /// level_idc from profile-level-id: how big a picture they can take.
+    pub level: u8,
+    /// RTCP feedback they offered for it: "nack pli", "ccm fir".
+    pub fb: Vec<String>,
+    /// The ID of the video orientation header extension, when they use it.
+    pub cvo: Option<u8>,
+}
+
+impl VideoCodec {
+    /// What we send, within their level (H.264 Annex A frame sizes and rates):
+    /// width, height, bits per second.
+    pub fn picture(&self) -> (u16, u16, u32) {
+        match self.level {
+            0..=10 => (176, 144, 64_000),
+            11 => (320, 240, 150_000),
+            12 => (320, 240, 300_000),
+            13 | 20 => (320, 240, 500_000),
+            21 => (480, 360, 600_000),
+            22..=30 => (640, 480, 800_000),
+            _ => (1280, 720, 900_000),
+        }
+    }
+}
+
+/// One media description of someone else's SDP: the first audio one, with the first video one
+/// beside it.
 #[derive(Clone, Debug, Default)]
 pub struct Remote {
     pub addr: Option<IpAddr>,
@@ -38,66 +80,57 @@ pub struct Remote {
     pub preconditions: bool,
     /// Its a=curr:qos local line says its resources are ready.
     pub ready: bool,
+    /// a=rtcp: the port for RTCP, when it isn't the next one.
+    pub rtcp: Option<u16>,
+    /// a=rtcp-fb values: payload type (or *) and the feedback.
+    pub fb: Vec<String>,
+    /// a=extmap ID of urn:3gpp:video-orientation.
+    pub cvo: Option<u8>,
+    pub video: Option<Box<Remote>>,
+    /// Every m= line.
+    pub lines: Vec<Line>,
 }
 
 impl Remote {
     pub fn parse(body: &[u8], content_type: &str) -> Option<Remote> {
         let text = String::from_utf8_lossy(body);
         let text = if content_type.starts_with("multipart/") { sdp_part(&text, content_type)? } else { text.to_string() };
-        let mut r = Remote { direction: "sendrecv".into(), ..Default::default() };
-        let (mut in_audio, mut seen_audio) = (false, false);
-        let mut session_addr = None;
-        let mut rtpmap = std::collections::HashMap::new();
-        let mut fmtp = std::collections::HashMap::new();
-        let mut pts = vec![];
+        let mut session = vec![];
+        // each m= line: what it is, its port and formats (if it makes sense), and its lines
+        type Section<'a> = (Line, Option<(u16, Vec<u8>)>, Vec<&'a str>);
+        let mut sections: Vec<Section> = vec![];
         for line in text.lines() {
             let line = line.trim();
             if let Some(m) = line.strip_prefix("m=") {
-                in_audio = m.starts_with("audio ") && !seen_audio;
-                if in_audio {
-                    seen_audio = true;
-                    let f: Vec<&str> = m.split_whitespace().collect();
-                    r.port = f.get(1)?.split('/').next()?.parse().ok()?;
-                    pts = f.iter().skip(3).filter_map(|p| p.parse::<u8>().ok()).collect();
-                }
-                continue;
-            }
-            if let Some(c) = line.strip_prefix("c=") {
-                let a = c.split_whitespace().nth(2).and_then(|a| a.split('/').next()?.parse::<IpAddr>().ok());
-                if in_audio { r.addr = a } else if !seen_audio { session_addr = a }
-                continue;
-            }
-            if !in_audio && seen_audio {
-                continue;
-            }
-            let Some(a) = line.strip_prefix("a=") else { continue };
-            if ["sendrecv", "sendonly", "recvonly", "inactive"].contains(&a) {
-                r.direction = a.into();
-            } else if let Some(v) = a.strip_prefix("rtpmap:") {
-                let (pt, enc) = v.split_once(' ')?;
-                let mut e = enc.split('/');
-                let pt: u8 = pt.parse().ok()?;
-                rtpmap.insert(pt, (e.next()?.to_string(), e.next().and_then(|x| x.parse().ok()).unwrap_or(8000)));
-            } else if let Some(v) = a.strip_prefix("fmtp:") {
-                if let Some((pt, p)) = v.split_once(' ') {
-                    if let Ok(pt) = pt.parse::<u8>() {
-                        fmtp.insert(pt, p.to_string());
-                    }
-                }
-            } else if a.starts_with("des:qos") {
-                r.preconditions = true;
-            } else if let Some(v) = a.strip_prefix("curr:qos local ") {
-                r.ready = v.trim() == "sendrecv";
+                let f: Vec<&str> = m.split_whitespace().collect();
+                let head = Line { kind: f.first().unwrap_or(&"").to_string(), proto: f.get(2).unwrap_or(&"RTP/AVP").to_string(), fmt: f.get(3).unwrap_or(&"0").to_string() };
+                let port = f.get(1).and_then(|p| p.split('/').next()?.parse::<u16>().ok());
+                let ports = port.map(|p| (p, f.iter().skip(3).filter_map(|p| p.parse::<u8>().ok()).collect()));
+                sections.push((head, ports, vec![]));
+            } else if let Some(s) = sections.last_mut() {
+                s.2.push(line);
+            } else {
+                session.push(line);
             }
         }
-        if !seen_audio {
-            return None;
+        let session_addr = session.iter().find_map(|l| addr(l.strip_prefix("c=")?));
+        let session_dir = session.iter().find_map(|l| direction(l.strip_prefix("a=")?)).unwrap_or("sendrecv");
+        let mut audio = None;
+        let mut video = None;
+        for (head, ports, lines) in &sections {
+            let slot = match head.kind.as_str() {
+                "audio" => &mut audio,
+                "video" => &mut video,
+                _ => continue,
+            };
+            if slot.is_none() {
+                // a broken audio line spoils the lot, as before; a broken video line is just left out
+                *slot = Some(ports.as_ref().and_then(|(port, pts)| section(*port, pts, lines, session_addr, session_dir)));
+            }
         }
-        r.addr = r.addr.or(session_addr);
-        for pt in pts {
-            let (name, rate) = rtpmap.get(&pt).cloned().unwrap_or_else(|| (match pt { 0 => "PCMU", 8 => "PCMA", _ => "" }.into(), 8000));
-            r.formats.push((pt, name, rate, fmtp.get(&pt).cloned().unwrap_or_default()));
-        }
+        let mut r = audio??;
+        r.video = video.flatten().map(Box::new);
+        r.lines = sections.into_iter().map(|s| s.0).collect();
         Some(r)
     }
 
@@ -108,6 +141,12 @@ impl Remote {
         }
     }
 
+    /// Where RTCP goes: a=rtcp, or the next port.
+    pub fn rtcp_target(&self) -> Option<(Ipv6Addr, u16)> {
+        let (a, p) = self.target()?;
+        Some((a, self.rtcp.unwrap_or(p.wrapping_add(1))))
+    }
+
     /// The first format of theirs that we can speak.
     pub fn choose(&self) -> Option<Codec> {
         let dtmf = |rate: u32| self.formats.iter().find(|f| f.1.eq_ignore_ascii_case("telephone-event") && f.2 == rate).map(|f| f.0);
@@ -116,7 +155,7 @@ impl Remote {
             if !wb && !(name.eq_ignore_ascii_case("AMR") && *rate == 8000) {
                 continue;
             }
-            let p = |n: &str| fmtp.split(';').find_map(|x| x.trim().strip_prefix(n).map(|v| v.trim().to_string()));
+            let p = |n: &str| param(fmtp, n);
             // we don't do interleaving, CRC or robust sorting
             if p("interleaving=").is_some() || p("crc=").as_deref() == Some("1") || p("robust-sorting=").as_deref() == Some("1") {
                 continue;
@@ -138,6 +177,93 @@ impl Remote {
         }
         None
     }
+
+    /// The H.264 format of theirs to use, Constrained Baseline first (what browsers encode).
+    pub fn choose_video(&self) -> Option<VideoCodec> {
+        self.choose_video_at(VIDEO_LEVEL)
+    }
+
+    /// The same, at level `cap` at most (H.264 level_idc, such as 30 for 3.0).
+    pub fn choose_video_at(&self, cap: u8) -> Option<VideoCodec> {
+        let h264 = self.formats.iter().filter(|f| {
+            f.1.eq_ignore_ascii_case("H264") && f.2 == 90000 && param(&f.3, "packetization-mode=").as_deref() == Some("1")
+        });
+        // RFC 6184 8.1: without one, it's Baseline level 1
+        let profile = |fmtp: &str| param(fmtp, "profile-level-id=").unwrap_or_else(|| "42000a".into()).to_ascii_lowercase();
+        let (pt, _, _, fmtp) = h264.clone().find(|f| profile(&f.3).starts_with("42")).or(h264.clone().next())?;
+        let theirs = u8::from_str_radix(profile(fmtp).get(4..6)?, 16).ok()?;
+        // no higher than we offer: in an answer, the level both sides use (RFC 6184 8.2.2)
+        let level = theirs.min(cap);
+        let fb = self.fb.iter().filter_map(|v| {
+            let (p, what) = v.split_once(' ')?;
+            (p == "*" || p.parse() == Ok(*pt)).then(|| what.trim().to_string())
+        }).collect();
+        let fmtp = fmtp.split(';').map(str::trim).filter(|x| !x.is_empty() && !x.starts_with("sprop-")).map(|x| match x.strip_prefix("profile-level-id=") {
+            Some(p) if level < theirs && p.len() == 6 => format!("profile-level-id={}{level:02X}", &p[..4]),
+            _ => x.to_string(),
+        }).collect::<Vec<_>>().join(";");
+        Some(VideoCodec { pt: *pt, fmtp, level, fb, cvo: self.cvo })
+    }
+}
+
+fn param(fmtp: &str, n: &str) -> Option<String> {
+    fmtp.split(';').find_map(|x| x.trim().strip_prefix(n).map(|v| v.trim().to_string()))
+}
+
+fn addr(c: &str) -> Option<IpAddr> {
+    c.split_whitespace().nth(2)?.split('/').next()?.parse().ok()
+}
+
+fn direction(a: &str) -> Option<&'static str> {
+    ["sendrecv", "sendonly", "recvonly", "inactive"].into_iter().find(|d| *d == a)
+}
+
+/// One media section, from its m= line's port and formats and its other lines.
+fn section(port: u16, pts: &[u8], lines: &[&str], session_addr: Option<IpAddr>, session_dir: &str) -> Option<Remote> {
+    let mut r = Remote { port, direction: session_dir.into(), ..Default::default() };
+    let mut rtpmap = std::collections::HashMap::new();
+    let mut fmtp = std::collections::HashMap::new();
+    for line in lines {
+        if let Some(c) = line.strip_prefix("c=") {
+            r.addr = addr(c);
+            continue;
+        }
+        let Some(a) = line.strip_prefix("a=") else { continue };
+        if let Some(d) = direction(a) {
+            r.direction = d.into();
+        } else if let Some(v) = a.strip_prefix("rtpmap:") {
+            let (pt, enc) = v.split_once(' ')?;
+            let mut e = enc.split('/');
+            let pt: u8 = pt.parse().ok()?;
+            rtpmap.insert(pt, (e.next()?.to_string(), e.next().and_then(|x| x.parse().ok()).unwrap_or(8000)));
+        } else if let Some(v) = a.strip_prefix("fmtp:") {
+            if let Some((pt, p)) = v.split_once(' ') {
+                if let Ok(pt) = pt.parse::<u8>() {
+                    fmtp.insert(pt, p.to_string());
+                }
+            }
+        } else if a.starts_with("des:qos") {
+            r.preconditions = true;
+        } else if let Some(v) = a.strip_prefix("curr:qos local ") {
+            r.ready = v.trim() == "sendrecv";
+        } else if let Some(v) = a.strip_prefix("rtcp:") {
+            r.rtcp = v.split_whitespace().next().and_then(|p| p.parse().ok());
+        } else if let Some(v) = a.strip_prefix("rtcp-fb:") {
+            r.fb.push(v.split_whitespace().collect::<Vec<_>>().join(" "));
+        } else if let Some(v) = a.strip_prefix("extmap:") {
+            if let Some((id, uri)) = v.split_once(' ') {
+                if uri.trim() == "urn:3gpp:video-orientation" {
+                    r.cvo = id.split('/').next().and_then(|i| i.parse().ok()).filter(|i| (1..=14).contains(i));
+                }
+            }
+        }
+    }
+    r.addr = r.addr.or(session_addr);
+    for pt in pts {
+        let (name, rate) = rtpmap.get(pt).cloned().unwrap_or_else(|| (match pt { 0 => "PCMU", 8 => "PCMA", _ => "" }.into(), 8000));
+        r.formats.push((*pt, name, rate, fmtp.get(pt).cloned().unwrap_or_default()));
+    }
+    Some(r)
 }
 
 fn sdp_part(text: &str, content_type: &str) -> Option<String> {
@@ -151,6 +277,41 @@ fn sdp_part(text: &str, content_type: &str) -> Option<String> {
     None
 }
 
+/// The H.264 level we offer and answer with at most: 3.0, at most 720x576. With 3.1 a Xiaomi
+/// (Snapdragon 8 Gen 2) sent 1280x720 at 30 fps, its camera dropped frames now and then, each
+/// drop leaked a slot in its encoder, and after 16 its video stopped for good, 20 to 60 s into
+/// each call. At 640x480 it has less than half the work.
+pub const VIDEO_LEVEL: u8 = 0x1e;
+
+/// The most video we take by default, in kbit/s.
+pub const VIDEO_KBPS: u32 = 960;
+
+/// The H.264 level for the largest picture a phone is set to take ("1280x720", "640x480" or
+/// "320x240"; anything else, the usual).
+pub fn video_level(size: &str) -> u8 {
+    match size {
+        "1280x720" => 31,
+        "320x240" => 13,
+        _ => VIDEO_LEVEL,
+    }
+}
+
+/// Our video stream in an offer or answer.
+pub struct OursVideo<'a> {
+    pub port: u16,
+    /// The H.264 level we offer (an answer has the chosen one).
+    pub level: u8,
+    /// The most we take, in kbit/s (b=AS): the other side sends no more.
+    pub kbps: u32,
+    /// None in an offer.
+    pub chosen: Option<&'a VideoCodec>,
+    pub direction: &'a str,
+}
+
+/// The payload type and orientation extension ID we offer for video.
+pub const VIDEO_PT: u8 = 112;
+pub const CVO_ID: u8 = 7;
+
 /// What we write: an offer with everything, or an answer with what was chosen.
 pub struct Ours<'a> {
     pub addr: Ipv6Addr,
@@ -162,11 +323,54 @@ pub struct Ours<'a> {
     /// Preconditions, when the offer used them. Over Wi-Fi ours are always ready.
     pub preconditions: Option<bool>,
     pub direction: &'a str,
+    /// Video, if we want it; refused (port 0) if the session has a video line and this is None.
+    pub video: Option<OursVideo<'a>>,
+    /// The session's m= lines so far, kept in order: an answer has the offer's, and a later
+    /// offer may not drop any (RFC 3264 8). Empty for a first offer.
+    pub lines: &'a [Line],
 }
 
 impl Ours<'_> {
     pub fn text(&self) -> String {
         let mut s = format!("v=0\r\no=- {} {} IN IP6 {}\r\ns=-\r\nc=IN IP6 {}\r\nt=0 0\r\n", self.session, self.version, self.addr, self.addr);
+        let mut lines = self.lines.to_vec();
+        if !lines.iter().any(|l| l.kind == "audio") {
+            lines.insert(0, Line { kind: "audio".into(), proto: "RTP/AVP".into(), fmt: "0".into() });
+        }
+        if self.video.is_some() && !lines.iter().any(|l| l.kind == "video") {
+            lines.push(Line { kind: "video".into(), proto: "RTP/AVP".into(), fmt: VIDEO_PT.to_string() });
+        }
+        let (mut audio_done, mut video_done) = (false, false);
+        for l in &lines {
+            if l.kind == "audio" && !audio_done {
+                audio_done = true;
+                s += &self.audio();
+            } else if l.kind == "video" && !video_done && self.video.is_some() {
+                video_done = true;
+                s += &self.video();
+            } else {
+                video_done |= l.kind == "video";
+                s += &format!("m={} 0 {} {}\r\n", l.kind, l.proto, l.fmt);
+            }
+        }
+        s
+    }
+
+    fn qos(&self) -> String {
+        let mut s = String::new();
+        if let Some(remote_ready) = self.preconditions {
+            s += "a=curr:qos local sendrecv\r\n";
+            s += &format!("a=curr:qos remote {}\r\n", if remote_ready { "sendrecv" } else { "none" });
+            s += "a=des:qos mandatory local sendrecv\r\na=des:qos mandatory remote sendrecv\r\n";
+            if !remote_ready {
+                s += "a=conf:qos remote sendrecv\r\n";
+            }
+        }
+        s
+    }
+
+    fn audio(&self) -> String {
+        let mut s = String::new();
         let fmt = |pt: u8, wb: bool, oa: bool, mode: Option<u8>| {
             let mut f = format!("a=rtpmap:{pt} {}/{}/1\r\na=fmtp:{pt} ", if wb { "AMR-WB" } else { "AMR" }, if wb { 16000 } else { 8000 });
             if oa {
@@ -200,15 +404,35 @@ impl Ours<'_> {
                 }
             }
         }
-        if let Some(remote_ready) = self.preconditions {
-            s += "a=curr:qos local sendrecv\r\n";
-            s += &format!("a=curr:qos remote {}\r\n", if remote_ready { "sendrecv" } else { "none" });
-            s += "a=des:qos mandatory local sendrecv\r\na=des:qos mandatory remote sendrecv\r\n";
-            if !remote_ready {
-                s += "a=conf:qos remote sendrecv\r\n";
+        s += &self.qos();
+        s += &format!("a=ptime:20\r\na=maxptime:240\r\na={}\r\n", self.direction);
+        s
+    }
+
+    fn video(&self) -> String {
+        let Some(v) = &self.video else { return String::new() };
+        let mut s;
+        match v.chosen {
+            None => {
+                let pt = VIDEO_PT;
+                s = format!("m=video {} RTP/AVP {pt}\r\nb=AS:{}\r\n", v.port, v.kbps);
+                s += &format!("a=rtpmap:{pt} H264/90000\r\na=fmtp:{pt} profile-level-id=42C0{:02X};packetization-mode=1\r\n", v.level);
+                s += &format!("a=rtcp-fb:{pt} nack pli\r\na=rtcp-fb:{pt} ccm fir\r\n");
+                s += &format!("a=extmap:{CVO_ID} urn:3gpp:video-orientation\r\n");
+            }
+            Some(c) => {
+                s = format!("m=video {} RTP/AVP {}\r\nb=AS:{}\r\n", v.port, c.pt, v.kbps);
+                s += &format!("a=rtpmap:{} H264/90000\r\na=fmtp:{} {}\r\n", c.pt, c.pt, c.fmtp);
+                for f in c.fb.iter().filter(|f| *f == "nack pli" || *f == "ccm fir") {
+                    s += &format!("a=rtcp-fb:{} {f}\r\n", c.pt);
+                }
+                if let Some(id) = c.cvo {
+                    s += &format!("a=extmap:{id} urn:3gpp:video-orientation\r\n");
+                }
             }
         }
-        s += &format!("a=ptime:20\r\na=maxptime:240\r\na={}\r\n", self.direction);
+        s += &self.qos();
+        s += &format!("a={}\r\n", v.direction);
         s
     }
 }
@@ -226,10 +450,65 @@ mod tests {
         assert_eq!(r.target().unwrap().1, 30000);
         let c = r.choose().unwrap();
         assert_eq!((c.wb, c.pt, c.octet_align, c.mode, c.dtmf), (true, 116, false, 2, Some(111)));
-        let ours = Ours { addr: "2001:db8::2".parse().unwrap(), port: 4000, session: 1, version: 1, chosen: Some(&c), preconditions: Some(false), direction: "sendrecv" };
+        let ours = Ours { addr: "2001:db8::2".parse().unwrap(), port: 4000, session: 1, version: 1, chosen: Some(&c), preconditions: Some(false), direction: "sendrecv", video: None, lines: &r.lines };
         let back = Remote::parse(ours.text().as_bytes(), "application/sdp").unwrap();
         assert_eq!(back.choose().unwrap().pt, 116);
         assert!(back.ready);
+    }
+
+    /// What an Android phone offers for a video call, roughly.
+    const VIDEO: &str = "m=video 40000 RTP/AVP 105 104 103\r\nb=AS:640\r\na=rtpmap:105 H265/90000\r\na=fmtp:105 profile-id=1;level-id=93\r\na=rtpmap:104 H264/90000\r\na=fmtp:104 profile-level-id=42C00C;packetization-mode=0\r\na=rtpmap:103 H264/90000\r\na=fmtp:103 profile-level-id=42C01E;packetization-mode=1;sprop-parameter-sets=Z0LAHtoCgL0g,aM4G4g==\r\na=rtcp-fb:* nack pli\r\na=rtcp-fb:103 ccm fir\r\na=rtcp-fb:103 ccm tmmbr\r\na=rtcp:40003\r\na=extmap:4 urn:3gpp:video-orientation\r\na=curr:qos local none\r\na=des:qos mandatory local sendrecv\r\na=sendrecv\r\n";
+
+    #[test]
+    fn answers_a_video_call() {
+        let offer = format!("{PHONE}{VIDEO}m=text 41000 RTP/AVP 98\r\n");
+        let r = Remote::parse(offer.as_bytes(), "application/sdp").unwrap();
+        assert_eq!(r.lines.iter().map(|l| &l.kind[..]).collect::<Vec<_>>(), ["audio", "video", "text"]);
+        let v = r.video.as_ref().unwrap();
+        assert_eq!(v.rtcp_target().unwrap().1, 40003);
+        let k = v.choose_video().unwrap();
+        assert_eq!(k, VideoCodec { pt: 103, fmtp: "profile-level-id=42C01E;packetization-mode=1".into(), level: 30, fb: vec!["nack pli".into(), "ccm fir".into(), "ccm tmmbr".into()], cvo: Some(4) });
+        assert_eq!(k.picture().0, 640);
+        let c = r.choose().unwrap();
+        let answer = |video: Option<OursVideo>| Ours { addr: "2001:db8::2".parse().unwrap(), port: 4000, session: 1, version: 1, chosen: Some(&c), preconditions: Some(true), direction: "sendrecv", video, lines: &r.lines }.text();
+        let yes = answer(Some(OursVideo { port: 4002, level: VIDEO_LEVEL, kbps: VIDEO_KBPS, chosen: Some(&k), direction: "recvonly" }));
+        let m: Vec<&str> = yes.lines().filter(|l| l.starts_with("m=")).collect();
+        assert_eq!(m, ["m=audio 4000 RTP/AVP 116 111", "m=video 4002 RTP/AVP 103", "m=text 0 RTP/AVP 98"]);
+        assert!(yes.contains("a=rtcp-fb:103 nack pli\r\na=rtcp-fb:103 ccm fir\r\na=extmap:4 urn:3gpp:video-orientation\r\na=curr:qos local sendrecv"));
+        assert!(!yes.contains("tmmbr") && !yes.contains("sprop") && yes.contains("a=recvonly\r\nm=text"));
+        let back = Remote::parse(yes.as_bytes(), "application/sdp").unwrap();
+        let bv = back.video.unwrap();
+        assert_eq!((bv.direction.as_str(), bv.choose_video().unwrap().pt), ("recvonly", 103));
+        // refused: port 0, in its place
+        let no = answer(None);
+        assert_eq!(no.lines().filter(|l| l.starts_with("m=")).collect::<Vec<_>>(), ["m=audio 4000 RTP/AVP 116 111", "m=video 0 RTP/AVP 105", "m=text 0 RTP/AVP 98"]);
+        // only packetization-mode=0, or no H.264: nothing to choose
+        let narrow = VIDEO.replace("packetization-mode=1", "packetization-mode=0");
+        let r = Remote::parse(format!("{PHONE}{narrow}").as_bytes(), "application/sdp").unwrap();
+        assert!(r.video.unwrap().choose_video().is_none());
+    }
+
+    #[test]
+    fn offers_video() {
+        let ours = Ours { addr: "2001:db8::2".parse().unwrap(), port: 4000, session: 1, version: 1, chosen: None, preconditions: None, direction: "sendrecv", video: Some(OursVideo { port: 4002, level: VIDEO_LEVEL, kbps: 512, chosen: None, direction: "sendrecv" }), lines: &[] };
+        assert!(ours.text().contains("m=video 4002 RTP/AVP 112\r\nb=AS:512\r\n"), "the most video we take");
+        let r = Remote::parse(ours.text().as_bytes(), "application/sdp").unwrap();
+        assert_eq!(r.choose().unwrap().pt, 104);
+        let v = r.video.unwrap();
+        assert_eq!((v.port, v.choose_video().unwrap().level, v.cvo), (4002, 0x1e, Some(CVO_ID)));
+        // a higher level from them is answered with ours, both in the fmtp and as what we send
+        let high = VIDEO.replace("42C01E", "42C01F");
+        let k = Remote::parse(format!("{PHONE}{high}").as_bytes(), "application/sdp").unwrap().video.unwrap().choose_video().unwrap();
+        assert_eq!((k.level, k.fmtp.as_str()), (0x1e, "profile-level-id=42C01E;packetization-mode=1"));
+        // a phone set for 1280x720 takes their 3.1, and sends that size itself
+        let r = Remote::parse(format!("{PHONE}{high}").as_bytes(), "application/sdp").unwrap();
+        let k = r.video.unwrap().choose_video_at(video_level("1280x720")).unwrap();
+        assert_eq!((k.level, k.picture().0), (31, 1280));
+        assert_eq!((video_level("320x240"), video_level("nonsense")), (13, VIDEO_LEVEL));
+        // a later offer keeps a refused video line
+        let lines = [Line { kind: "audio".into(), proto: "RTP/AVP".into(), fmt: "104".into() }, Line { kind: "video".into(), proto: "RTP/AVP".into(), fmt: "103".into() }];
+        let later = Ours { video: None, lines: &lines, ..ours };
+        assert!(later.text().contains("m=video 0 RTP/AVP 103\r\n"));
     }
 
     #[test]

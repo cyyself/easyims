@@ -90,7 +90,7 @@ impl World {
     }
 
     fn dev(&self, lab: usize, s: &ue::sim::Sim, n: u8) -> Dev {
-        let cfg = Config { imsi: s.imsi.clone(), ki: s.ki.clone().try_into().unwrap(), opc: s.opc.clone().try_into().unwrap(), mnc_len: 2, sqn: [0; 32], smsc: easyims::config::SMS_CENTRE.into() };
+        let cfg = Config { imsi: s.imsi.clone(), ki: s.ki.clone().try_into().unwrap(), opc: s.opc.clone().try_into().unwrap(), mnc_len: 2, sqn: [0; 32], smsc: easyims::config::SMS_CENTRE.into(), video_kbps: 0, no_report_blocks: false, video_level: 0 };
         Dev { p: Phone::new(cfg, self.labs[lab].now), lab, n, seen: vec![] }
     }
 
@@ -251,7 +251,7 @@ fn a_phone_moves_between_servers() {
     // it goes without a word (out of Wi-Fi range), and comes back on west with its SIM
     let Some(Ev::Sqn(sqn)) = a.seen.iter().rev().find(|e| matches!(e, Ev::Sqn(_))).cloned() else { panic!() };
     let s = &sims[0];
-    let cfg = Config { imsi: s.imsi.clone(), ki: s.ki.clone().try_into().unwrap(), opc: s.opc.clone().try_into().unwrap(), mnc_len: 2, sqn, smsc: easyims::config::SMS_CENTRE.into() };
+    let cfg = Config { imsi: s.imsi.clone(), ki: s.ki.clone().try_into().unwrap(), opc: s.opc.clone().try_into().unwrap(), mnc_len: 2, sqn, smsc: easyims::config::SMS_CENTRE.into(), video_kbps: 0, no_report_blocks: false, video_level: 0 };
     let mut moved = Dev { p: Phone::new(cfg, w.labs[1].now), lab: 1, n: 1, seen: vec![] };
     w.run(&mut [&mut c], 200_000); // east's tunnel for the old one times out
     w.run(&mut [&mut moved, &mut c], 3_000);

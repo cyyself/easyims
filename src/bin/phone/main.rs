@@ -4,6 +4,7 @@
 
 mod audio;
 mod state;
+mod video;
 mod web;
 
 use std::io::{Read, Write};
@@ -28,8 +29,9 @@ const HELP: &str = "easyims-phone - a Wi-Fi Calling phone with a virtual SIM
     runs, and your shell keeps it in its history.
   easyims-phone open            open the running phone in the browser
   easyims-phone status
-  easyims-phone call NUMBER
-  easyims-phone answer
+  easyims-phone call NUMBER [--video]
+  easyims-phone answer [--video]
+  easyims-phone camera on|off   in a video call (on adds video to a call)
   easyims-phone hangup
   easyims-phone text NUMBER MESSAGE
   easyims-phone quit
@@ -275,8 +277,13 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        ["call", n] => post("/api/dial", serde_json::json!({ "number": n })).map(|_| println!("calling {n}")),
+        ["call", n] | ["call", n, "--video"] | ["call", "--video", n] => {
+            let video = args.iter().any(|a| a == "--video");
+            post("/api/dial", serde_json::json!({ "number": n, "video": video })).map(|_| println!("calling {n}"))
+        }
         ["answer"] => post("/api/answer", serde_json::json!({})).map(|_| ()),
+        ["answer", "--video"] => post("/api/answer", serde_json::json!({ "video": true })).map(|_| ()),
+        ["camera", on @ ("on" | "off")] => post("/api/camera", serde_json::json!({ "on": on == "on" })).map(|_| ()),
         ["hangup"] => post("/api/hangup", serde_json::json!({})).map(|_| ()),
         ["text", n, ref words @ ..] if !words.is_empty() => {
             post("/api/text", serde_json::json!({ "to": n, "text": words.join(" ") })).map(|_| println!("sending"))

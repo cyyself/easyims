@@ -106,12 +106,13 @@ function type(k) {
 $("back").addEventListener("click", () => { $("number").value = $("number").value.slice(0, -1); });
 $("number").addEventListener("keydown", (e) => { if (e.key === "Enter") dial($("number").value); });
 $("call").addEventListener("click", () => dial($("number").value));
+$("video-call").addEventListener("click", () => dial($("number").value, true));
 
-function dial(n) {
+function dial(n, video) {
   n = n.trim();
   if (!n) return;
   audioContext(); // a click: the browser lets sound start now
-  act("dial", { number: n });
+  act("dial", { number: n, video: !!video });
 }
 
 // ---- call sound: the browser has the microphone and speaker, and the phone gets and gives
@@ -248,17 +249,299 @@ $("call-audio").addEventListener("click", () => {
   renderCall();
 });
 
+// ---- call video: the browser has the camera, the screen and the codec (WebCodecs, H.264).
+// The phone only cuts our pictures into packets and puts theirs back together; they go back and
+// forth over a WebSocket of their own (see video.rs).
+
+let vid = null, vidError = "";
+
+function wantVideo() {
+  const c = state && state.call;
+  return !!c && c.state === "talking" && (c.video.send || c.video.receive);
+}
+
+function syncVideo() {
+  const c = state.call;
+  if (!wantVideo()) {
+    stopVideo();
+    vidError = "";
+    return;
+  }
+  if (!vid && !vidError) startVideo();
+  if (!vid) return;
+  if (c.video.send && !vid.cam && !vid.camStarting && !vid.camError) startCamera(vid, c.video);
+  if (!c.video.send) stopCamera(vid);
+}
+
+function startVideo() {
+  if (!("VideoDecoder" in window)) {
+    vidError = "this browser can't show video (it has no WebCodecs)";
+    return;
+  }
+  const ws = new WebSocket(`ws://${location.host}/api/video?t=${encodeURIComponent(token)}`);
+  ws.binaryType = "arraybuffer";
+  const v = { ws, dec: null, t: 0, rotation: 0, seen: false, asked: 0, forceKey: true, cam: null, camStarting: false, camError: "",
+    got: 0, gotKeys: 0, shown: 0, errors: 0, encoded: 0, rxBytes: 0, txBytes: 0, theirSize: "", ourSize: "",
+    last: { at: performance.now(), rx: 0, tx: 0, shown: 0, encoded: 0 } };
+  v.statsTimer = setInterval(() => stats(v), 1000);
+  ws.onmessage = (e) => theirs(v, new Uint8Array(e.data));
+  ws.onopen = () => note(v, `video opened; WebCodecs decoder ${"VideoDecoder" in window}, encoder ${"VideoEncoder" in window}`);
+  v.counts = setInterval(() => note(v, `pictures got ${v.got} (${v.gotKeys} keyframes), shown ${v.shown}, decoder errors ${v.errors}; ours encoded ${v.encoded}`), 5000);
+  ws.onclose = () => {
+    if (vid === v) {
+      stopVideo();
+      vidError = "the video connection closed (is the phone open in another tab?)";
+      if (state) renderCall();
+    }
+  };
+  vid = v;
+}
+
+// a line for easyims-phone's log
+function note(v, text) {
+  if (v.ws.readyState === 1) v.ws.send(new Uint8Array([3, ...new TextEncoder().encode(text)]));
+}
+
+function stopVideo() {
+  if (!vid) return;
+  const v = vid;
+  vid = null;
+  clearInterval(v.counts);
+  clearInterval(v.statsTimer);
+  $("stats-them").textContent = $("stats-us").textContent = "";
+  chip();
+  v.ws.onclose = null;
+  v.ws.close();
+  stopCamera(v);
+  if (v.dec && v.dec.state !== "closed") v.dec.close();
+  const cv = $("remote");
+  cv.width = cv.height = 0;
+}
+
+// a keyframe from them, at most once a second
+function askKey(v) {
+  if (Date.now() - v.asked < 1000 || v.ws.readyState !== 1) return;
+  v.asked = Date.now();
+  v.ws.send(new Uint8Array([2]));
+}
+
+// the decoder's codec, from the stream's SPS: profile, constraints and level
+function avcCodec(d) {
+  for (let i = 0; i + 6 < d.length; i++) {
+    if (d[i] === 0 && d[i + 1] === 0 && d[i + 2] === 1 && (d[i + 3] & 0x1f) === 7) {
+      return "avc1." + [d[i + 4], d[i + 5], d[i + 6]].map((x) => x.toString(16).padStart(2, "0")).join("");
+    }
+  }
+  return null;
+}
+
+function theirs(v, b) {
+  if (vid !== v) return;
+  if (b[0] === 2) {
+    v.forceKey = true;
+    return;
+  }
+  if (b[0] !== 1 || b.length < 5) return;
+  const key = b[1] === 1, data = b.subarray(4);
+  v.got++;
+  v.gotKeys += key;
+  v.rxBytes += data.length;
+  v.rotation = b[2] | (b[3] << 8);
+  if (v.dec && (v.dec.state === "closed" || v.dec.decodeQueueSize > 20)) {
+    // broken, or far behind: start again from a keyframe
+    if (v.dec.state !== "closed") v.dec.close();
+    v.dec = null;
+  }
+  if (!v.dec) {
+    if (!key) return askKey(v);
+    const dec = new VideoDecoder({
+      output: (f) => draw(v, f),
+      error: (err) => {
+        v.errors++;
+        note(v, "decoder error: " + err.message);
+        if (v.dec === dec) v.dec = null;
+        askKey(v);
+      },
+    });
+    const codec = avcCodec(data) || "avc1.42e01f";
+    try {
+      dec.configure({ codec, optimizeForLatency: true });
+      note(v, "decoding their video as " + codec);
+    } catch (err) {
+      vidError = "can't show their video: " + err.message;
+      note(v, `decoder ${codec}: ${err.message}`);
+      return renderCall();
+    }
+    v.dec = dec;
+  }
+  v.dec.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: (v.t += 66666), data }));
+}
+
+// their picture, turned upright
+function draw(v, f) {
+  if (vid !== v) return f.close();
+  const cv = $("remote"), r = v.rotation % 360, side = r === 90 || r === 270;
+  const w = f.displayWidth, h = f.displayHeight, W = side ? h : w, H = side ? w : h;
+  if (cv.width !== W || cv.height !== H) {
+    cv.width = W;
+    cv.height = H;
+  }
+  const g = cv.getContext("2d");
+  g.setTransform(1, 0, 0, 1, W / 2, H / 2);
+  g.rotate((r * Math.PI) / 180);
+  g.drawImage(f, -w / 2, -h / 2, w, h);
+  f.close();
+  v.shown++;
+  v.theirSize = `${W} × ${H}`;
+  if (!v.seen) {
+    v.seen = true;
+    renderCall();
+  }
+}
+
+// an H.264 encoder that this browser has, within the level they can take
+async function encoderConfig({ width, height, bitrate, level }) {
+  const l = Math.max(level, 0x0b).toString(16).padStart(2, "0");
+  for (const codec of [`avc1.42e0${l}`, `avc1.4200${l}`, "avc1.42e01f", "avc1.42001f"]) {
+    const config = { codec, width, height, bitrate, framerate: 15, latencyMode: "realtime", avc: { format: "annexb" } };
+    try {
+      if ((await VideoEncoder.isConfigSupported(config)).supported) return config;
+    } catch (e) { /* the next one */ }
+  }
+  throw new Error("this browser can't encode H.264 video");
+}
+
+async function startCamera(v, want) {
+  v.camStarting = true;
+  try {
+    if (!("VideoEncoder" in window)) throw new Error("this browser can't send video (it has no WebCodecs)");
+    const config = await encoderConfig(want);
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: want.width }, height: { ideal: want.height }, frameRate: { ideal: 15 } },
+    });
+    if (vid !== v || !wantVideo() || !state.call.video.send) {
+      stream.getTracks().forEach((t) => t.stop());
+      v.camStarting = false;
+      return;
+    }
+    const enc = new VideoEncoder({
+      output: (chunk) => {
+        if (vid !== v || v.ws.readyState !== 1) return;
+        const b = new Uint8Array(9 + chunk.byteLength);
+        b[0] = 1;
+        new DataView(b.buffer).setBigUint64(1, BigInt(Math.max(0, Math.round(chunk.timestamp))), true);
+        chunk.copyTo(b.subarray(9));
+        v.ws.send(b);
+        v.encoded++;
+        v.txBytes += chunk.byteLength;
+      },
+      error: (err) => {
+        note(v, "encoder error: " + err.message);
+        v.camError = "the video encoder stopped: " + err.message;
+        stopCamera(v);
+        renderCall();
+      },
+    });
+    enc.configure(config);
+    const track = stream.getVideoTracks()[0].getSettings();
+    note(v, `camera ${track.width}x${track.height}; encoding ${config.codec} ${config.width}x${config.height} at ${config.bitrate} bit/s`);
+    const canvas = document.createElement("canvas");
+    canvas.width = config.width;
+    canvas.height = config.height;
+    const self = $("self-view");
+    self.srcObject = stream;
+    self.play().catch(() => {});
+    const cam = { stream, enc, canvas, n: 0 };
+    v.ourSize = `${config.width} × ${config.height}`;
+    cam.timer = setInterval(() => grab(v, cam), 1000 / 15);
+    v.cam = cam;
+  } catch (err) {
+    v.camError = err.name === "NotAllowedError" ? "allow the camera for this page" : err.message;
+    note(v, "camera: " + v.camError);
+  }
+  v.camStarting = false;
+  renderCall();
+}
+
+// one picture from the camera: cropped to the size we send, encoded; a keyframe when they
+// ask, and every 4 seconds anyway
+function grab(v, cam) {
+  const el = $("self-view");
+  if (v.cam !== cam || el.readyState < 2 || cam.enc.encodeQueueSize > 2) return;
+  const { width: W, height: H } = cam.canvas, sw = el.videoWidth, sh = el.videoHeight;
+  const k = Math.max(W / sw, H / sh);
+  cam.canvas.getContext("2d").drawImage(el, (W - sw * k) / 2, (H - sh * k) / 2, sw * k, sh * k);
+  const f = new VideoFrame(cam.canvas, { timestamp: Math.round(performance.now() * 1000) });
+  const key = v.forceKey || cam.n % 60 === 0;
+  v.forceKey = false;
+  cam.n++;
+  cam.enc.encode(f, { keyFrame: key });
+  f.close();
+}
+
+function stopCamera(v) {
+  if (!v || !v.cam) return;
+  const cam = v.cam;
+  v.cam = null;
+  clearInterval(cam.timer);
+  cam.stream.getTracks().forEach((t) => t.stop());
+  if (cam.enc.state !== "closed") cam.enc.close();
+  $("self-view").srcObject = null;
+}
+
+// the call's chip: the codec, then each side's video, the lines there are
+function chip() {
+  const lines = ["call-codec", "stats-them", "stats-us"].map($);
+  $("call-chip").hidden = lines.every((l) => !l.textContent);
+}
+
+// what the video does, once a second: their picture and ours, size, frames and bit rate
+function stats(v) {
+  const now = performance.now(), l = v.last, secs = (now - l.at) / 1000;
+  const line = (who, size, frames, bytes) => size ? `${who}: ${size} · ${Math.round(frames / secs)} fps · ${Math.round((bytes * 8) / secs / 1000)} kbit/s` : "";
+  $("stats-them").textContent = line("Them", v.theirSize, v.shown - l.shown, v.rxBytes - l.rx);
+  $("stats-us").textContent = v.cam ? line("You", v.ourSize, v.encoded - l.encoded, v.txBytes - l.tx) : "";
+  chip();
+  v.last = { at: now, rx: v.rxBytes, tx: v.txBytes, shown: v.shown, encoded: v.encoded };
+}
+
+// in a video call, the buttons and text fade out after a few seconds without the mouse, a
+// touch or a key, leaving the video; any of those brings them back
+let idleTimer = null;
+function wake() {
+  const s = $("call-screen");
+  s.classList.remove("idle");
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => {
+    if (s.classList.contains("video-on") && !padOpen) s.classList.add("idle");
+  }, 4000);
+}
+for (const e of ["pointermove", "pointerdown", "touchstart"]) $("call-screen").addEventListener(e, wake, { passive: true });
+document.addEventListener("keydown", wake);
+
+$("camera").addEventListener("click", () => act("camera", { on: !state.call.video.camera }));
+$("stage-note").addEventListener("click", () => {
+  vidError = "";
+  if (vid) vid.camError = "";
+  renderCall();
+});
+
 // ---- calls
 
 $("answer").addEventListener("click", () => {
   audioContext();
   act("answer");
 });
+$("answer-video").addEventListener("click", () => {
+  audioContext();
+  act("answer", { video: true });
+});
 $("hangup").addEventListener("click", () => act("hangup"));
 
 function renderCall() {
   const c = state.call, s = $("call-screen");
   syncSound();
+  syncVideo();
   s.hidden = !c;
   if (!c) return;
   avatar($("call-avatar"), c.number);
@@ -266,6 +549,7 @@ function renderCall() {
   const ringing = c.incoming && c.state === "ringing";
   s.classList.toggle("ringing", ringing);
   $("answer").hidden = !ringing;
+  $("answer-video").hidden = !(ringing && c.offered_video);
   const talking = c.state === "talking";
   $("call-tools").hidden = !(talking || (!c.incoming && c.state === "ringing"));
   $("pad").hidden = !talking;
@@ -274,12 +558,30 @@ function renderCall() {
   $("mute").classList.toggle("on", muted);
   $("mute-label").textContent = muted ? "Unmute" : "Mute";
   $("pad").classList.toggle("on", padOpen);
-  $("call-codec").hidden = !c.codec;
+  renderVideo(c, talking);
   $("call-codec").textContent = c.codec ? "HD voice · " + c.codec : "";
+  chip();
   const asleep = sound && ctx && ctx.state === "suspended";
   $("call-audio").hidden = !soundError && !asleep;
   $("call-audio").textContent = soundError ? "No sound: " + soundError + ". Tap to try again." : asleep ? "Tap here for sound" : "";
   tickCall();
+}
+
+function renderVideo(c, talking) {
+  const v = c.video, on = wantVideo();
+  const screen = $("call-screen");
+  if (on && !screen.classList.contains("video-on")) wake();
+  if (!on || padOpen) screen.classList.remove("idle");
+  screen.classList.toggle("video-on", on);
+  $("stage").hidden = !on;
+  $("remote").hidden = !(v.receive && vid && vid.seen);
+  $("self-view").hidden = !(vid && vid.cam);
+  const problem = vidError || (vid && vid.camError);
+  $("stage-note").textContent = problem ? "Video: " + problem + ". Tap to try again."
+    : v.receive ? (vid && vid.seen ? "" : "Waiting for their picture…") : "Their camera is off";
+  $("camera").hidden = !talking;
+  $("camera").classList.toggle("on", !v.camera);
+  $("camera-label").textContent = v.camera ? "Stop video" : "Video";
 }
 
 function tickCall() {
@@ -440,6 +742,7 @@ function fillForm() {
   const s = state.settings;
   for (const k of ["imsi", "epdg", "ike_port", "natt_port", "smsc"]) form.elements[k].value = s[k];
   form.elements.mnc_len.value = String(s.mnc_len);
+  form.elements.video_size.value = s.video_size || "640x480";
   form.elements.ki.placeholder = s.has_keys ? "Saved · type to replace" : "32 hex digits";
   form.elements.opc.placeholder = s.has_keys ? "Saved · type to replace" : "32 hex digits";
   formFilled = true;
@@ -450,6 +753,7 @@ form.addEventListener("submit", async (e) => {
   const body = {
     imsi: f.imsi.value, ki: f.ki.value, opc: f.opc.value, epdg: f.epdg.value, smsc: f.smsc.value,
     ike_port: +f.ike_port.value, natt_port: +f.natt_port.value, mnc_len: +f.mnc_len.value,
+    video_size: f.video_size.value,
   };
   try {
     show(await api("settings", body));

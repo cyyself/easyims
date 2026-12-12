@@ -13,6 +13,8 @@ use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub type Media = (SyncSender<[i16; FRAME]>, Arc<Mutex<Receiver<[i16; FRAME]>>>);
+/// The call's pictures: ours to the phone, theirs (and keyframe requests) to the page.
+pub type VideoMedia = (SyncSender<(Vec<u8>, u64)>, Arc<Mutex<Receiver<easyims::phone::video::Out>>>);
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub fn unix_ms() -> u64 {
@@ -58,6 +60,22 @@ pub struct Call {
     /// When it was answered, Unix milliseconds.
     pub answered: Option<u64>,
     pub codec: String,
+    /// They called with video.
+    pub offered_video: bool,
+    pub video: VideoView,
+}
+
+/// What the call's video does, for the page.
+#[derive(Serialize, Clone, Default)]
+pub struct VideoView {
+    pub send: bool,
+    pub receive: bool,
+    pub camera: bool,
+    pub width: u16,
+    pub height: u16,
+    pub bitrate: u32,
+    /// H.264 level_idc to encode at.
+    pub level: u8,
 }
 
 /// Settings without the keys: what the page may see.
@@ -70,6 +88,7 @@ pub struct Visible {
     pub mnc_len: usize,
     pub smsc: String,
     pub has_keys: bool,
+    pub video_size: String,
 }
 
 pub struct State {
@@ -85,6 +104,9 @@ pub struct State {
     pub media: Option<Media>,
     /// Counts pages that connected for audio: only the newest is heard.
     pub listener: u64,
+    pub video: Option<VideoMedia>,
+    /// Counts pages that connected for video: only the newest is used.
+    pub viewer: u64,
     /// Texts handed to the phone, waiting for an ID, then for a result.
     handed: Vec<(String, usize)>,
     sending: BTreeMap<u32, (String, usize)>,
@@ -107,7 +129,7 @@ impl State {
             "registered": self.registered,
             "number": self.number,
             "configured": s.problem().is_none(),
-            "settings": Visible { imsi: s.imsi.clone(), epdg: s.epdg.clone(), ike_port: s.ike_port, natt_port: s.natt_port, mnc_len: s.mnc_len, smsc: s.smsc.clone(), has_keys: !s.ki.is_empty() },
+            "settings": Visible { imsi: s.imsi.clone(), epdg: s.epdg.clone(), ike_port: s.ike_port, natt_port: s.natt_port, mnc_len: s.mnc_len, smsc: s.smsc.clone(), has_keys: !s.ki.is_empty(), video_size: s.video_size.clone() },
             "call": self.call,
             "texts": self.history.texts,
             "unread": unread,
@@ -161,9 +183,12 @@ impl State {
         self.save_history();
     }
 
-    pub fn dial(&mut self, number: &str) {
-        self.call = Some(Call { state: "calling", number: number.into(), incoming: false, answered: None, codec: String::new() });
-        if !self.send(Command::Dial(number.into())) {
+    pub fn dial(&mut self, number: &str, video: bool) {
+        self.call = Some(Call {
+            state: "calling", number: number.into(), incoming: false, answered: None, codec: String::new(), offered_video: false,
+            video: VideoView { camera: video, ..Default::default() },
+        });
+        if !self.send(if video { Command::DialVideo(number.into()) } else { Command::Dial(number.into()) }) {
             self.call = None;
             self.status = "not connected".into();
         }
@@ -240,8 +265,16 @@ impl State {
                 self.status = why;
             }
             Event::Sqn(_) => {}
-            Event::Incoming { from, .. } => {
-                self.call = Some(Call { state: "ringing", number: from, incoming: true, answered: None, codec: String::new() });
+            Event::Incoming { from, video, .. } => {
+                self.call = Some(Call {
+                    state: "ringing", number: from, incoming: true, answered: None, codec: String::new(), offered_video: video,
+                    video: VideoView::default(),
+                });
+            }
+            Event::Video { send, receive, camera, width, height, bitrate, level, .. } => {
+                if let Some(c) = &mut self.call {
+                    c.video = VideoView { send, receive, camera, width, height, bitrate, level };
+                }
             }
             Event::Ringing { .. } => {
                 if let Some(c) = &mut self.call {
@@ -273,7 +306,7 @@ pub fn load(dir: PathBuf) -> Shared {
     let history = std::fs::read(dir.join("history.json")).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
     let s = State {
         dir, settings, version: 1, status: "not set up yet".into(), registered: false, number: String::new(), call: None, history,
-        media: None, listener: 0, handed: vec![], sending: BTreeMap::new(), commands: None, runner: 0, quit: false,
+        media: None, listener: 0, video: None, viewer: 0, handed: vec![], sending: BTreeMap::new(), commands: None, runner: 0, quit: false,
     };
     Arc::new((Mutex::new(s), Condvar::new()))
 }
@@ -301,6 +334,7 @@ pub fn connect(shared: &Shared) {
             s.status = format!("connecting to {}", s.settings.epdg);
             s.commands = Some(h.commands.clone());
             s.media = Some((h.mic.clone(), h.speaker.clone()));
+            s.video = Some((h.camera.clone(), h.screen.clone()));
             s.changed();
             cv.notify_all();
             drop(s);

@@ -57,7 +57,7 @@ struct Dev {
 fn dev(lab: &Lab, s: &ue::sim::Sim, n: u8) -> Dev {
     let cfg = Config {
         imsi: s.imsi.clone(), ki: s.ki.clone().try_into().unwrap(), opc: s.opc.clone().try_into().unwrap(),
-        mnc_len: 2, sqn: [0; 32], smsc: easyims::config::SMS_CENTRE.into(),
+        mnc_len: 2, sqn: [0; 32], smsc: easyims::config::SMS_CENTRE.into(), video_kbps: 0, no_report_blocks: false, video_level: 0,
     };
     Dev { p: Phone::new(cfg, lab.now), n, seen: vec![] }
 }
@@ -134,7 +134,7 @@ fn a_call_answered_and_hung_up() {
     let (mut lab, mut a, mut b) = pair();
     let call = a.p.dial("1002").unwrap();
     run(&mut lab, &mut [&mut a, &mut b], 1_000);
-    let Some(Ev::Incoming { call: theirs, from }) = b.seen.iter().find(|e| matches!(e, Ev::Incoming { .. })).cloned() else { panic!("{:?}", b.seen) };
+    let Some(Ev::Incoming { call: theirs, from, .. }) = b.seen.iter().find(|e| matches!(e, Ev::Incoming { .. })).cloned() else { panic!("{:?}", b.seen) };
     assert_eq!(from, "1001");
     assert!(a.seen.contains(&Ev::Ringing { call }), "{:?}", a.seen);
     b.p.answer().unwrap();
@@ -193,6 +193,8 @@ fn answers_a_phone_that_wants_preconditions() {
     let r = a.next(&mut lab);
     assert_eq!(r.code(), 183, "{r:?}");
     assert!(r.all("Require").iter().any(|v| v.contains("100rel")));
+    // a voice call, but phones offer to add video only if our Contact says we can
+    assert!(r.get("Contact").ends_with(";video"), "{}", r.get("Contact"));
     let body = String::from_utf8_lossy(&r.body).to_string();
     assert!(body.contains("a=rtpmap:98 AMR-WB/16000") && body.contains("a=curr:qos local sendrecv"), "{body}");
     da.remote = r.get("To").into();
@@ -317,6 +319,9 @@ fn sound_over_amr_narrowband() {
         run(&mut lab, &mut [&mut a], 20);
         b.pump(&mut lab);
         while let Some((_, to, d)) = b.rtp.pop_front() {
+            if (200..=206).contains(&d[1]) {
+                continue; // our RTCP sender reports
+            }
             assert_eq!(d[1] & 0x7f, 97);
             b.send_rtp(&mut lab, to, relay, &d);
         }
@@ -434,4 +439,143 @@ fn wireshark_live_for_one_sim() {
     }
     assert!(n > 5, "{n} packets");
     assert_eq!(prefixes.len(), 1, "only the SIM asked for");
+}
+
+// ---- video
+
+/// A picture as a browser's H.264 encoder gives it: SPS, PPS and an IDR slice, or a P slice.
+fn picture(n: u8, key: bool) -> Vec<u8> {
+    let mut v = vec![];
+    if key {
+        v.extend([0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1e, n, 0, 0, 0, 1, 0x68, 0xce, n]);
+    }
+    v.extend([0, 0, 0, 1, if key { 0x65 } else { 0x41 }]);
+    v.extend((0..3000u32).map(|i| (i as u8).wrapping_mul(n) | 1));
+    v
+}
+
+fn pictures(d: &mut Dev) -> Vec<Vec<u8>> {
+    std::iter::from_fn(|| d.p.take_video()).filter_map(|o| match o {
+        easyims::phone::video::Out::Frame { data, .. } => Some(data),
+        _ => None,
+    }).collect()
+}
+
+/// The last thing said about the call's video: sending, receiving, camera on.
+fn video(d: &Dev) -> Option<(bool, bool, bool)> {
+    d.seen.iter().rev().find_map(|e| match e {
+        Ev::Video { send, receive, camera, .. } => Some((*send, *receive, *camera)),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_video_call() {
+    let (mut lab, mut a, mut b) = pair();
+    a.p.dial_with("1002", true).unwrap();
+    run(&mut lab, &mut [&mut a, &mut b], 1_000);
+    assert!(b.seen.iter().any(|e| matches!(e, Ev::Incoming { video: true, .. })), "{:?}", b.seen);
+    b.p.answer_with(true).unwrap();
+    run(&mut lab, &mut [&mut a, &mut b], 500);
+    assert_eq!((video(&a), video(&b)), (Some((true, true, true)), Some((true, true, true))));
+    assert!(a.seen.iter().any(|e| matches!(e, Ev::Video { width: 640, height: 480, .. })), "{:?}", a.seen);
+    // pictures both ways, through the server's relay
+    let sent = [picture(1, true), picture(2, false)];
+    for (i, p) in sent.iter().enumerate() {
+        a.p.send_video(p, i as u64 * 66_666);
+    }
+    b.p.send_video(&picture(3, true), 0);
+    run(&mut lab, &mut [&mut a, &mut b], 200);
+    assert_eq!(pictures(&mut b), sent);
+    assert_eq!(pictures(&mut a), [picture(3, true)]);
+    // b can't decode: a is asked for a keyframe
+    b.p.request_keyframe();
+    run(&mut lab, &mut [&mut a, &mut b], 200);
+    assert_eq!(a.p.take_video(), Some(easyims::phone::video::Out::KeyFrame));
+}
+
+#[test]
+fn video_added_to_a_call_and_taken_away() {
+    let (mut lab, mut a, mut b) = pair();
+    a.p.dial("1002").unwrap();
+    run(&mut lab, &mut [&mut a, &mut b], 1_000);
+    assert!(b.seen.iter().any(|e| matches!(e, Ev::Incoming { video: false, .. })), "{:?}", b.seen);
+    b.p.answer().unwrap();
+    run(&mut lab, &mut [&mut a, &mut b], 500);
+    assert_eq!((video(&a), video(&b)), (Some((false, false, false)), Some((false, false, false))));
+    // a's camera on: b sees, but its own camera stays off until it says so
+    a.p.set_camera(true).unwrap();
+    run(&mut lab, &mut [&mut a, &mut b], 500);
+    assert_eq!((video(&a), video(&b)), (Some((true, false, true)), Some((false, true, false))));
+    a.p.send_video(&picture(4, true), 0);
+    run(&mut lab, &mut [&mut a, &mut b], 200);
+    assert_eq!(pictures(&mut b), [picture(4, true)]);
+    b.p.set_camera(true).unwrap();
+    run(&mut lab, &mut [&mut a, &mut b], 500);
+    assert_eq!((video(&a), video(&b)), (Some((true, true, true)), Some((true, true, true))));
+    a.p.set_camera(false).unwrap();
+    run(&mut lab, &mut [&mut a, &mut b], 500);
+    assert_eq!((video(&a), video(&b)), (Some((false, true, false)), Some((true, false, true))));
+    // the sound went on all along
+    assert_eq!((a.p.call_state().unwrap().1, b.p.call_state().unwrap().1), (CallState::Talking, CallState::Talking));
+}
+
+#[test]
+fn a_video_call_answered_without_video() {
+    let (mut lab, mut a, mut b) = pair();
+    a.p.dial_with("1002", true).unwrap();
+    run(&mut lab, &mut [&mut a, &mut b], 1_000);
+    b.p.answer().unwrap();
+    run(&mut lab, &mut [&mut a, &mut b], 500);
+    assert_eq!((video(&a), video(&b)), (Some((false, false, false)), Some((false, false, false))));
+    a.p.send_video(&picture(5, true), 0);
+    run(&mut lab, &mut [&mut a, &mut b], 200);
+    assert!(pictures(&mut b).is_empty());
+}
+
+/// A phone like a real one calls with video and preconditions; ours answers early (183), so
+/// answering without video takes it away in a re-INVITE once the call is up.
+#[test]
+fn a_phones_video_call_answered_without_video() {
+    let (mut lab, sims) = Lab::new(&["1001", "1002"]);
+    let mut a = UePhone::ready(&mut lab, &sims[0], 1, "1001", Style::default());
+    let mut b = dev(&lab, &sims[1], 2);
+    run(&mut lab, &mut [&mut b], 2_000);
+    let video_sdp = |ready: &str| format!("m=video 5002 RTP/AVP 103\r\na=rtpmap:103 H264/90000\r\na=fmtp:103 profile-level-id=42C01E;packetization-mode=1\r\na=curr:qos local {ready}\r\na=des:qos mandatory local sendrecv\r\na=sendrecv\r\n");
+    let offer = sdp(a.me(), 5000, "") + &video_sdp("none");
+    let mut da = invite(&mut lab, &mut a, "tel:1002", &offer);
+    assert_eq!(a.next(&mut lab).code(), 100);
+    run(&mut lab, &mut [&mut b], 500);
+    assert!(b.seen.iter().any(|e| matches!(e, Ev::Incoming { video: true, .. })), "{:?}", b.seen);
+    let r = a.next(&mut lab);
+    assert_eq!(r.code(), 183, "{r:?}");
+    let body = String::from_utf8_lossy(&r.body).to_string();
+    assert!(body.contains("a=rtpmap:103 H264/90000") && !body.contains("m=video 0 "), "{body}");
+    da.remote = r.get("To").into();
+    da.target = r.get("Contact").trim_matches(['<', '>']).into();
+    da.send(&mut lab, &mut a, "PRACK", &format!("RAck: {} 1 INVITE\r\n", r.get("RSeq")), &[]);
+    run(&mut lab, &mut [&mut b], 500);
+    assert_eq!(a.next(&mut lab).code(), 200);
+    let update = sdp(a.me(), 5000, "a=curr:qos local sendrecv\r\n") + &video_sdp("sendrecv");
+    da.send(&mut lab, &mut a, "UPDATE", SDP, update.as_bytes());
+    run(&mut lab, &mut [&mut b], 500);
+    assert_eq!(a.next(&mut lab).code(), 200);
+    assert_eq!(a.next(&mut lab).code(), 180);
+    b.p.answer().unwrap();
+    run(&mut lab, &mut [&mut b], 100);
+    assert_eq!(a.next(&mut lab).code(), 200);
+    let last = std::mem::replace(&mut da.cseq, 1);
+    da.send(&mut lab, &mut a, "ACK", "", &[]);
+    da.cseq = last;
+    run(&mut lab, &mut [&mut b], 500);
+    let re = a.next(&mut lab);
+    assert_eq!(re.method(), "INVITE");
+    let body = String::from_utf8_lossy(&re.body).to_string();
+    assert!(body.contains("m=video 0 ") && body.contains("m=audio "), "{body}");
+    let answer = sdp(a.me(), 5000, "a=curr:qos local sendrecv\r\n") + "m=video 0 RTP/AVP 103\r\n";
+    a.respond(&mut lab, &re, 200, "OK", &format!("{SDP}Contact: {}\r\n", a.contact()), answer.as_bytes());
+    run(&mut lab, &mut [&mut b], 500);
+    assert_eq!(a.next(&mut lab).method(), "ACK");
+    assert_eq!(video(&b), Some((false, false, false)));
+    assert!(matches!(b.p.call_state(), Some((_, CallState::Talking))));
 }

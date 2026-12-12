@@ -21,6 +21,15 @@ pub struct Settings {
     pub smsc: String,
     /// The SIM's sequence numbers, as a real SIM keeps them.
     pub sqn: String,
+    /// The most video to take in a call, in kbit/s (b=AS: the other phone sends no more).
+    /// 0 or missing: 960.
+    pub video_kbps: u32,
+    /// Leave report blocks (what we receive) out of our RTCP: to find out whether a phone
+    /// reacts to them. Sender reports go on.
+    pub no_report_blocks: bool,
+    /// The largest video picture to take and send: "1280x720", "640x480" (the usual) or
+    /// "320x240".
+    pub video_size: String,
 }
 
 impl std::fmt::Debug for Settings {
@@ -76,6 +85,9 @@ impl Settings {
             mnc_len: self.mnc_len,
             sqn: sqn_from_string(&self.sqn),
             smsc: self.centre(),
+            video_kbps: self.video_kbps,
+            no_report_blocks: self.no_report_blocks,
+            video_level: super::sdp::video_level(&self.video_size),
         })
     }
 

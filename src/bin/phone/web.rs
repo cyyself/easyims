@@ -3,7 +3,8 @@
 //! Every API call needs the token from the address the program prints, in an `X-Token`
 //! header. Hosts other than 127.0.0.1 and localhost are refused (against DNS rebinding), and
 //! writes must be JSON, which other sites can't send without asking first. The page never sees
-//! Ki or OPc. Call audio is a WebSocket (see audio.rs), with the token in its address.
+//! Ki or OPc. Call audio and video are WebSockets (see audio.rs and video.rs), with the token in
+//! their addresses.
 
 use crate::state::{self, Shared};
 use easyims::phone::runner::Command;
@@ -110,6 +111,19 @@ pub fn serve(listener: TcpListener, port: u16, token: String, shared: Shared) {
 #[derive(Deserialize)]
 struct Dial {
     number: String,
+    #[serde(default)]
+    video: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct Answer {
+    #[serde(default)]
+    video: bool,
+}
+
+#[derive(Deserialize)]
+struct Camera {
+    on: bool,
 }
 
 #[derive(Deserialize)]
@@ -135,6 +149,8 @@ struct Form {
     natt_port: u16,
     mnc_len: usize,
     smsc: String,
+    #[serde(default)]
+    video_size: String,
 }
 
 #[derive(Deserialize)]
@@ -183,9 +199,9 @@ fn handle(mut s: TcpStream, port: u16, token: &str, shared: &Shared) {
     if !req.path.starts_with("/api/") {
         return error(&mut s, 404, "no such page");
     }
-    // call audio: a WebSocket can't carry X-Token, so the token is in the address, and only
-    // this phone's page may open it
-    if req.path == "/api/audio" {
+    // call audio and video: a WebSocket can't carry X-Token, so the token is in the address,
+    // and only this phone's page may open it
+    if req.path == "/api/audio" || req.path == "/api/video" {
         let t = req.query.split('&').find_map(|p| p.strip_prefix("t=")).unwrap_or("");
         let origin = req.header("Origin").unwrap_or("");
         let ours = origin == format!("http://127.0.0.1:{port}") || origin == format!("http://localhost:{port}");
@@ -197,6 +213,9 @@ fn handle(mut s: TcpStream, port: u16, token: &str, shared: &Shared) {
             return error(&mut s, 403, "open the address easyims-phone printed: it has the key");
         }
         let key = key.to_string();
+        if req.path == "/api/video" {
+            return crate::video::serve(s, &key, shared.clone());
+        }
         return crate::audio::serve(s, &key, shared.clone());
     }
     let ok = req.header("X-Token").is_some_and(|t| easyims::base::crypto::ct_eq(t.as_bytes(), token.as_bytes()));
@@ -227,10 +246,16 @@ fn handle(mut s: TcpStream, port: u16, token: &str, shared: &Shared) {
                     if !st.registered {
                         return Err("not registered yet".into());
                     }
-                    st.dial(d.number.trim());
+                    st.dial(d.number.trim(), d.video);
                     Ok(())
                 }),
-                "/api/answer" => if st.send(Command::Answer) { Ok(()) } else { Err("not connected".into()) },
+                "/api/answer" => {
+                    let a = serde_json::from_slice::<Answer>(&req.body).unwrap_or_default();
+                    if st.send(if a.video { Command::AnswerVideo } else { Command::Answer }) { Ok(()) } else { Err("not connected".into()) }
+                }
+                "/api/camera" => serde_json::from_slice::<Camera>(&req.body).map_err(|e| e.to_string()).and_then(|c| {
+                    if st.send(Command::Camera(c.on)) { Ok(()) } else { Err("not connected".into()) }
+                }),
                 "/api/key" => serde_json::from_slice::<Key>(&req.body).map_err(|e| e.to_string()).and_then(|k| {
                     let key = k.key.chars().next().filter(|c| k.key.len() == 1 && easyims::phone::rtp::event(*c).is_some()).ok_or("only 0-9, * and #")?;
                     if st.send(Command::Press(key)) { Ok(()) } else { Err("not connected".into()) }
@@ -283,6 +308,9 @@ fn handle(mut s: TcpStream, port: u16, token: &str, shared: &Shared) {
                                 n.opc = f.opc.trim().to_lowercase();
                             }
                             (n.epdg, n.ike_port, n.natt_port, n.mnc_len, n.smsc) = (f.epdg.trim().into(), f.ike_port, f.natt_port, f.mnc_len, f.smsc.trim().into());
+                            if ["1280x720", "640x480", "320x240"].contains(&f.video_size.as_str()) {
+                                n.video_size = f.video_size;
+                            }
                             match n.problem() {
                                 Some(p) => Err(p.into()),
                                 None => {
