@@ -7,8 +7,11 @@ const HELP: &str = "easyims - Wi-Fi Calling for your own test SIMs
   easyims sim add NUMBER      create a SIM, for example: easyims sim add 1001
   easyims sim list            list SIMs, without keys
   easyims sim show NUMBER     show one SIM with its keys
-  easyims sim import NUMBER IMSI
-                              add an existing SIM; asks for its Ki and OPc
+  easyims sim import NUMBER IMSI [KI OPC [ICCID]]
+                              add an existing SIM; without KI and OPC, asks
+                              for them and the ICCID. Keys on a command line
+                              show to other users while it runs, and stay in
+                              the shell's history
   easyims sim link NUMBER IMSI
                               give a number to a SIM that's in Open5GS
   easyims sim set NUMBER vowifi=on|off volte=on|off wifi=on|off
@@ -116,9 +119,13 @@ fn run(args: &[&str], file: &Path, named: bool, json: bool, isim: bool, iccid: O
         }
         ["remove", n] => store.remove(n),
         ["esim", n, template, out] => esim(&cfg, &mut store, n, Path::new(template), Path::new(out), json, isim, iccid),
-        ["import", n, imsi] => {
-            let (ki, opc) = (ask("Ki")?, ask("OPc")?);
-            store.import(plmn, n, imsi, &ki, &opc)?;
+        ["import", n, imsi, ref keys @ ..] if matches!(keys.len(), 0 | 2 | 3) => {
+            // from the command line, or asked for: they stay out of the shell's history then
+            let (ki, opc, iccid) = match keys {
+                [ki, opc, rest @ ..] => (ki.to_string(), opc.to_string(), rest.first().map(|c| c.to_string()).unwrap_or_default()),
+                _ => (ask("Ki")?, ask("OPc")?, ask("ICCID [none]")?),
+            };
+            store.import(plmn, n, imsi, &ki, &opc, (!iccid.is_empty()).then_some(&iccid[..]))?;
             if json {
                 show(&mut store, plmn, n, true)?;
             }

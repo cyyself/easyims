@@ -465,14 +465,18 @@ impl Store {
     }
 
     /// Adds a SIM that already exists elsewhere.
-    pub fn import(&mut self, plmn: (&str, &str), number: &str, imsi: &str, ki: &str, opc: &str) -> Result<(), String> {
+    /// Adds an existing SIM: its IMSI, Ki and OPc, and its ICCID if known.
+    pub fn import(&mut self, plmn: (&str, &str), number: &str, imsi: &str, ki: &str, opc: &str, iccid: Option<&str>) -> Result<(), String> {
         if [ki, opc].iter().any(|k| unhex(k).map(|k| k.len()) != Some(16)) {
             return Err("Ki and OPc must be 32 hex digits".into());
         }
-        self.change(|s| s.existing(plmn, number, imsi, &ki.to_lowercase(), &opc.to_lowercase()))
+        if let Some(c) = iccid {
+            check_iccid(c)?;
+        }
+        self.change(|s| s.existing(plmn, number, imsi, &ki.to_lowercase(), &opc.to_lowercase(), iccid.unwrap_or("")))
     }
 
-    fn existing(&mut self, plmn: (&str, &str), number: &str, imsi: &str, ki: &str, opc: &str) -> Result<(), String> {
+    fn existing(&mut self, plmn: (&str, &str), number: &str, imsi: &str, ki: &str, opc: &str, iccid: &str) -> Result<(), String> {
         if imsi.len() != 15 || !imsi.bytes().all(|b| b.is_ascii_digit()) {
             return Err("the IMSI must be 15 digits".into());
         }
@@ -481,7 +485,7 @@ impl Store {
         }
         self.new_sim(plmn, number)?;
         let s = self.sims.last_mut().unwrap();
-        (s.imsi, s.ki, s.opc, s.iccid) = (imsi.into(), ki.into(), opc.into(), String::new());
+        (s.imsi, s.ki, s.opc, s.iccid) = (imsi.into(), ki.into(), opc.into(), iccid.into());
         self.removed.remove(imsi);
         Ok(())
     }
@@ -541,7 +545,7 @@ impl Store {
 
     /// Gives a number to a SIM whose keys are in Open5GS.
     pub fn link(&mut self, plmn: (&str, &str), number: &str, imsi: &str) -> Result<(), String> {
-        self.change(|s| s.existing(plmn, number, imsi, "", ""))
+        self.change(|s| s.existing(plmn, number, imsi, "", "", ""))
     }
 
     /// Turns a SIM's services on or off, with changes such as `volte=off`.
@@ -734,8 +738,10 @@ mod tests {
         assert_ne!(other.imsi, sim.imsi);
         s.remove("1001").unwrap();
         // the same SIM back: no resync needed
-        s.import(("001", "01"), "1001", &sim.imsi, &sim.ki, &sim.opc).unwrap();
+        assert!(s.import(("001", "01"), "1001", &sim.imsi, &sim.ki, &sim.opc, Some("8901")).is_err(), "a bad ICCID");
+        s.import(("001", "01"), "1001", &sim.imsi, &sim.ki, &sim.opc, Some(&sim.iccid)).unwrap();
         assert_eq!(s.sqn(&sim.imsi), Some(96));
+        assert_eq!(s.sims().iter().find(|x| x.imsi == sim.imsi).unwrap().iccid, sim.iccid);
         // what another server sends doesn't touch it
         let mut rec = Store::record(&s.sims().iter().find(|x| x.imsi == sim.imsi).unwrap().clone());
         rec.updated += 1000;
