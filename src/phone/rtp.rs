@@ -1,12 +1,15 @@
-//! RTP (RFC 3550) carrying AMR and AMR-WB (RFC 4867), a jitter buffer, and the codecs.
+//! RTP (RFC 3550) carrying AMR and AMR-WB (RFC 4867) or EVS (TS 26.445), a jitter buffer, and
+//! the codecs.
 //!
-//! Sound inside the phone is always 16 kHz, 20 ms frames of 320 samples. AMR (8 kHz) is
-//! resampled at the edge.
+//! Sound inside the phone is always 32 kHz, 20 ms frames of 640 samples: EVS takes and gives
+//! that (up to super-wideband); AMR-WB (16 kHz) and AMR (8 kHz) are resampled at the edge.
 
 use super::sdp::Codec;
 use std::collections::BTreeMap;
 
-pub const FRAME: usize = 320;
+/// The phone's sound: samples a second, and samples in 20 ms.
+pub const RATE: u32 = 32000;
+pub const FRAME: usize = 640;
 
 /// Speech bits per frame type.
 fn bits(wb: bool, ft: u8) -> usize {
@@ -152,37 +155,76 @@ pub fn build(pt: u8, marker: bool, seq: u16, ts: u32, ssrc: u32, payload: &[u8])
 }
 
 enum Enc {
-    Nb(amr::nb::Encoder),
-    Wb(amr::wb::Encoder),
+    /// AMR, at 8 kHz: two halvings from ours.
+    Nb(amr::nb::Encoder, [Half; 2]),
+    /// AMR-WB, at 16 kHz.
+    Wb(amr::wb::Encoder, Half),
+    #[cfg(feature = "evs")]
+    Evs(evs::Encoder),
 }
 
 enum Dec {
-    Nb(amr::nb::Decoder),
-    Wb(amr::wb::Decoder),
+    Nb(amr::nb::Decoder, [Half; 2]),
+    Wb(amr::wb::Decoder, Half),
+    #[cfg(feature = "evs")]
+    Evs(evs::Decoder),
 }
 
-/// Halves the rate: an average of pairs, which is enough for speech going to 8 kHz.
-fn down(pcm: &[i16; FRAME], prev: &mut i16) -> [i16; 160] {
-    let mut out = [0; 160];
-    for i in 0..160 {
-        let (a, b) = (pcm[2 * i] as i32, pcm[2 * i + 1] as i32);
-        let before = if i == 0 { *prev as i32 } else { pcm[2 * i - 1] as i32 };
-        out[i] = ((before + 2 * a + b) / 4) as i16;
-    }
-    *prev = pcm[FRAME - 1];
-    out
+/// Taps of the half-band low-pass filter that halves and doubles sampling rates.
+const TAPS: usize = 47;
+
+/// Halves or doubles a sampling rate. A windowed-sinc half-band low-pass filter (Blackman,
+/// 47 taps) keeps what's above the lower rate's Nyquist out: no aliasing either way.
+struct Half {
+    h: [f32; TAPS],
+    /// The last TAPS - 1 input samples (at the higher rate; for doubling, zero-stuffed).
+    hist: Vec<f32>,
 }
 
-/// Doubles the rate by linear interpolation.
-fn up(pcm: &[i16; 160], prev: &mut i16) -> [i16; FRAME] {
-    let mut out = [0; FRAME];
-    for i in 0..160 {
-        let before = if i == 0 { *prev } else { pcm[i - 1] };
-        out[2 * i] = ((before as i32 + pcm[i] as i32) / 2) as i16;
-        out[2 * i + 1] = pcm[i];
+impl Half {
+    fn new() -> Half {
+        let mut h = [0f32; TAPS];
+        let m = (TAPS - 1) as f64;
+        for (n, x) in h.iter_mut().enumerate() {
+            let t = n as f64 - m / 2.0;
+            let sinc = if t == 0.0 { 0.5 } else { (std::f64::consts::PI * t / 2.0).sin() / (std::f64::consts::PI * t) };
+            let w = 0.42 - 0.5 * (2.0 * std::f64::consts::PI * n as f64 / m).cos() + 0.08 * (4.0 * std::f64::consts::PI * n as f64 / m).cos();
+            *x = (sinc * w) as f32;
+        }
+        let sum: f32 = h.iter().sum();
+        h.iter_mut().for_each(|x| *x /= sum);
+        Half { h, hist: vec![0.0; TAPS - 1] }
     }
-    *prev = pcm[159];
-    out
+
+    fn filter(&mut self, x: f32) -> f32 {
+        self.hist.push(x);
+        let n = self.hist.len();
+        let y = self.h.iter().zip(self.hist[n - TAPS..].iter().rev()).map(|(h, x)| h * x).sum();
+        self.hist.drain(..n - (TAPS - 1));
+        y
+    }
+
+    fn down(&mut self, x: &[i16]) -> Vec<i16> {
+        let mut out = Vec::with_capacity(x.len() / 2);
+        for pair in x.chunks_exact(2) {
+            self.filter(pair[0] as f32);
+            out.push(clip(self.filter(pair[1] as f32)));
+        }
+        out
+    }
+
+    fn up(&mut self, x: &[i16]) -> Vec<i16> {
+        let mut out = Vec::with_capacity(x.len() * 2);
+        for s in x {
+            out.push(clip(2.0 * self.filter(*s as f32)));
+            out.push(clip(2.0 * self.filter(0.0)));
+        }
+        out
+    }
+}
+
+fn clip(x: f32) -> i16 {
+    x.round().clamp(-32768.0, 32767.0) as i16
 }
 
 /// One call's audio: encodes what we say, buffers and decodes what we hear.
@@ -193,9 +235,8 @@ pub struct Stream {
     seq: u16,
     ts: u32,
     ssrc: u32,
-    down_prev: i16,
-    up_prev: i16,
-    /// Received frames by their timestamp in frames: (type, good, bits).
+    /// Received frames by their timestamp in frames: (type, good, bits); for EVS, the frame's
+    /// bytes (every EVS frame is whole bytes)
     buffer: BTreeMap<u64, (u8, bool, Vec<u8>)>,
     /// Their timestamp, unwrapped to 64 bits, as of the last packet.
     last_ts: Option<(u32, u64)>,
@@ -232,15 +273,20 @@ pub fn event(key: char) -> Option<u8> {
 
 impl Stream {
     pub fn new(codec: Codec) -> Stream {
-        let (enc, dec) = if codec.wb {
-            (Enc::Wb(amr::wb::Encoder::new(false)), Dec::Wb(amr::wb::Decoder::new()))
-        } else {
-            (Enc::Nb(amr::nb::Encoder::new(false)), Dec::Nb(amr::nb::Decoder::new()))
+        let (enc, dec) = match &codec.evs {
+            #[cfg(feature = "evs")]
+            Some(e) => {
+                let bw = [evs::Bandwidth::Nb, evs::Bandwidth::Wb, evs::Bandwidth::Swb, evs::Bandwidth::Fb][e.bw.min(3) as usize];
+                // the rate and bandwidth were chosen among EVS's: no failure but memory
+                (Enc::Evs(evs::Encoder::new(RATE, e.rate, bw, false).expect("an EVS encoder")), Dec::Evs(evs::Decoder::new(RATE).expect("an EVS decoder")))
+            }
+            _ if codec.wb => (Enc::Wb(amr::wb::Encoder::new(false), Half::new()), Dec::Wb(amr::wb::Decoder::new(), Half::new())),
+            _ => (Enc::Nb(amr::nb::Encoder::new(false), [Half::new(), Half::new()]), Dec::Nb(amr::nb::Decoder::new(), [Half::new(), Half::new()])),
         };
         let r = crate::base::crypto::random::<10>();
         Stream {
             codec, enc, dec, seq: u16::from_be_bytes([r[0], r[1]]), ts: u32::from_be_bytes(r[2..6].try_into().unwrap()),
-            ssrc: u32::from_be_bytes(r[6..10].try_into().unwrap()), down_prev: 0, up_prev: 0, buffer: BTreeMap::new(),
+            ssrc: u32::from_be_bytes(r[6..10].try_into().unwrap()), buffer: BTreeMap::new(),
             last_ts: None, play: None, depth: 3, received: 0, lost: 0,
             keys: Default::default(), tone: None, rest: 0, sent: (0, 0),
         }
@@ -298,14 +344,25 @@ impl Stream {
         if let Some(p) = self.tone() {
             return p;
         }
-        let (ft, bits) = match &mut self.enc {
-            Enc::Wb(e) => e.encode(self.codec.mode, pcm),
-            Enc::Nb(e) => {
-                let half = down(pcm, &mut self.down_prev);
-                e.encode(self.codec.mode, &half)
+        let payload = match &mut self.enc {
+            #[cfg(feature = "evs")]
+            Enc::Evs(e) => {
+                let (frame, _) = e.encode(pcm);
+                super::evs_rtp::pack(&frame, self.codec.evs.as_ref().is_some_and(|x| x.hf_only))
+            }
+            Enc::Wb(e, half) => {
+                let wb: [i16; 320] = half.down(pcm).try_into().unwrap();
+                let (ft, bits) = e.encode(self.codec.mode, &wb);
+                pack(self.codec.octet_align, true, ft, &bits)
+            }
+            Enc::Nb(e, halves) => {
+                let wb = halves[0].down(pcm);
+                let nb: [i16; 160] = halves[1].down(&wb).try_into().unwrap();
+                let (ft, bits) = e.encode(self.codec.mode, &nb);
+                pack(self.codec.octet_align, false, ft, &bits)
             }
         };
-        let p = build(self.codec.pt, self.seq == 0, self.seq, self.ts, self.ssrc, &pack(self.codec.octet_align, self.codec.wb, ft, &bits));
+        let p = build(self.codec.pt, self.seq == 0, self.seq, self.ts, self.ssrc, &payload);
         self.seq = self.seq.wrapping_add(1);
         self.sent = (self.sent.0.wrapping_add(1), self.sent.1.wrapping_add((p.len() - 12) as u32));
         self.ts = self.ts.wrapping_add(self.samples());
@@ -318,7 +375,16 @@ impl Stream {
         if r.pt != self.codec.pt {
             return; // telephone-event, comfort noise of another kind: not for the speaker
         }
-        let Some(frames) = unpack(self.codec.octet_align, self.codec.wb, r.payload) else { return };
+        let frames = match &self.codec.evs {
+            Some(e) => match super::evs_rtp::frames(r.payload, e.hf_only) {
+                Some(f) => f.into_iter().map(|f| (0, f.is_some(), f.unwrap_or_default())).collect(),
+                None => return,
+            },
+            None => match unpack(self.codec.octet_align, self.codec.wb, r.payload) {
+                Some(f) => f,
+                None => return,
+            },
+        };
         let step = self.samples() as u64;
         let ts = match self.last_ts {
             None => r.ts as u64 + (1 << 32),
@@ -369,11 +435,20 @@ impl Stream {
         }
         let f = frame.as_ref().filter(|f| f.1).map(|f| (f.0, &f.2[..]));
         match &mut self.dec {
-            Dec::Wb(d) => d.decode(f, &mut out),
-            Dec::Nb(d) => {
-                let mut half = [0; 160];
-                d.decode(f, &mut half);
-                out = up(&half, &mut self.up_prev);
+            #[cfg(feature = "evs")]
+            Dec::Evs(d) => {
+                d.decode(f.map(|(_, b)| (b, b.len() * 8)), &mut out);
+            }
+            Dec::Wb(d, half) => {
+                let mut wb = [0; 320];
+                d.decode(f, &mut wb);
+                out.copy_from_slice(&half.up(&wb));
+            }
+            Dec::Nb(d, halves) => {
+                let mut nb = [0; 160];
+                d.decode(f, &mut nb);
+                let wb = halves[0].up(&nb);
+                out.copy_from_slice(&halves[1].up(&wb));
             }
         }
         out
@@ -387,7 +462,7 @@ mod tests {
     /// Keys go as RFC 4733 events in place of speech: 100 ms each, the end sent three times.
     #[test]
     fn keys_as_tones() {
-        let codec = crate::phone::sdp::Codec { wb: true, pt: 116, octet_align: false, mode: 8, dtmf: Some(105), fmtp: String::new() };
+        let codec = crate::phone::sdp::Codec { wb: true, pt: 116, octet_align: false, mode: 8, dtmf: Some(105), fmtp: String::new(), evs: None };
         let mut s = Stream::new(codec.clone());
         assert!(s.press(event('5').unwrap()) && s.press(event('#').unwrap()));
         assert!(!s.press(16));

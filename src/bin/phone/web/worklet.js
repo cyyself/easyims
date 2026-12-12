@@ -1,10 +1,10 @@
 // easyims phone: call sound, in the browser's audio thread. The phone wants 20 ms frames of
-// 16 kHz sound (320 samples of 16 bits); the browser runs at its own rate (often 48 kHz), so
+// 32 kHz sound (640 samples of 16 bits); the browser runs at its own rate (often 48 kHz), so
 // both ways are resampled, by linear interpolation: enough for speech.
 "use strict";
 
-const RATE = 16000;
-const FRAME = 320;
+const RATE = 32000;
+const FRAME = 640;
 
 // microphone: the browser's samples, as frames for the phone
 class Mic extends AudioWorkletProcessor {

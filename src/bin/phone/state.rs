@@ -2,6 +2,7 @@
 //! reads it and sends commands; sound runs in the same thread as the reports.
 
 use easyims::phone::engine::Event;
+use easyims::phone::sdp::Audio;
 use easyims::phone::runner::{self, Command, Handle, Report};
 use easyims::phone::settings::{write_private, Settings};
 use easyims::phone::sim::sqn_from_string;
@@ -89,6 +90,8 @@ pub struct Visible {
     pub smsc: String,
     pub has_keys: bool,
     pub video_size: String,
+    /// The audio codecs this phone has, best first, and whether each is on.
+    pub codecs: Vec<(&'static str, bool)>,
     /// The ePDG used when none is set: the home network's, by name.
     pub epdg_home: String,
 }
@@ -131,7 +134,7 @@ impl State {
             "registered": self.registered,
             "number": self.number,
             "configured": s.problem().is_none(),
-            "settings": Visible { imsi: s.imsi.clone(), epdg: s.epdg.clone(), ike_port: s.ike_port, natt_port: s.natt_port, mnc_len: s.mnc_len, smsc: s.smsc.clone(), has_keys: !s.ki.is_empty(), video_size: s.video_size.clone(), epdg_home: Settings { epdg: String::new(), ..s.clone() }.epdg_host() },
+            "settings": Visible { imsi: s.imsi.clone(), epdg: s.epdg.clone(), ike_port: s.ike_port, natt_port: s.natt_port, mnc_len: s.mnc_len, smsc: s.smsc.clone(), has_keys: !s.ki.is_empty(), video_size: s.video_size.clone(), codecs: Audio::NAMES.iter().map(|k| (*k, !s.codecs_off.iter().any(|c| c.eq_ignore_ascii_case(k)))).collect(), epdg_home: Settings { epdg: String::new(), ..s.clone() }.epdg_host() },
             "call": self.call,
             "texts": self.history.texts,
             "unread": unread,

@@ -40,9 +40,9 @@ pub enum Report {
 pub struct Handle {
     pub commands: Sender<Command>,
     pub reports: Receiver<Report>,
-    /// 20 ms of microphone sound at 16 kHz.
+    /// 20 ms of microphone sound at 32 kHz.
     pub mic: SyncSender<[i16; FRAME]>,
-    /// 20 ms to play at 16 kHz, while in a call. Shared, so a sound thread can take it.
+    /// 20 ms to play at 32 kHz, while in a call. Shared, so a sound thread can take it.
     pub speaker: Arc<Mutex<Receiver<[i16; FRAME]>>>,
     /// Our camera's pictures: H.264 access units (Annex B) and when they were taken, in µs.
     pub camera: SyncSender<(Vec<u8>, u64)>,

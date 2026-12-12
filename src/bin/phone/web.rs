@@ -9,6 +9,7 @@
 
 use crate::state::{self, Shared};
 use easyims::phone::runner::Command;
+use easyims::phone::sdp::Audio;
 use serde::Deserialize;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -161,6 +162,9 @@ struct Form {
     smsc: String,
     #[serde(default)]
     video_size: String,
+    /// The audio codecs turned on; missing: leave them as they are.
+    #[serde(default)]
+    codecs: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -323,6 +327,11 @@ fn handle(mut s: TcpStream, port: u16, remote: bool, token: &str, shared: &Share
                             (n.epdg, n.ike_port, n.natt_port, n.mnc_len, n.smsc) = (f.epdg.trim().into(), f.ike_port, f.natt_port, f.mnc_len, f.smsc.trim().into());
                             if ["1280x720", "640x480", "320x240"].contains(&f.video_size.as_str()) {
                                 n.video_size = f.video_size;
+                            }
+                            if let Some(on) = f.codecs {
+                                // off: what this phone has that isn't on (a codec of another build stays as it was)
+                                let others = n.codecs_off.iter().filter(|c| !Audio::NAMES.iter().any(|k| k.eq_ignore_ascii_case(c))).cloned();
+                                n.codecs_off = others.chain(Audio::NAMES.iter().filter(|k| !on.iter().any(|c| c.eq_ignore_ascii_case(k))).map(|k| k.to_string())).collect();
                             }
                             match n.problem() {
                                 Some(p) => Err(p.into()),

@@ -1,0 +1,12 @@
+[package]
+name = "evs"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "EVS speech codec for easyims-phone: 3GPP's reference C code (TS 26.442), compiled from a copy given at build time in EVS_SRC, behind a small safe interface"
+build = "build.rs"
+links = "evs"
+
+[build-dependencies]
+cc = "1"

@@ -30,6 +30,9 @@ pub struct Settings {
     /// The largest video picture to take and send: "1280x720", "640x480" (the usual) or
     /// "320x240".
     pub video_size: String,
+    /// Audio codecs turned off ("EVS", "AMR-WB", "AMR"): the rest are offered, best first,
+    /// and the other phone picks. Empty: all of them.
+    pub codecs_off: Vec<String>,
 }
 
 impl std::fmt::Debug for Settings {
@@ -57,6 +60,9 @@ impl Settings {
         }
         if self.mnc_len != 2 && self.mnc_len != 3 {
             return Some("the MNC has 2 or 3 digits");
+        }
+        if !super::sdp::Audio::without(&self.codecs_off).any() {
+            return Some("turn on at least one audio codec");
         }
         let c = self.smsc.trim();
         let digits = c.strip_prefix('+').unwrap_or(c);
@@ -102,6 +108,7 @@ impl Settings {
             video_kbps: self.video_kbps,
             no_report_blocks: self.no_report_blocks,
             video_level: super::sdp::video_level(&self.video_size),
+            audio: super::sdp::Audio::without(&self.codecs_off),
         })
     }
 

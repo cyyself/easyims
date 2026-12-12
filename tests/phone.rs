@@ -57,7 +57,7 @@ struct Dev {
 fn dev(lab: &Lab, s: &ue::sim::Sim, n: u8) -> Dev {
     let cfg = Config {
         imsi: s.imsi.clone(), ki: s.ki.clone().try_into().unwrap(), opc: s.opc.clone().try_into().unwrap(),
-        mnc_len: 2, sqn: [0; 32], smsc: easyims::config::SMS_CENTRE.into(), video_kbps: 0, no_report_blocks: false, video_level: 0,
+        mnc_len: 2, sqn: [0; 32], smsc: easyims::config::SMS_CENTRE.into(), video_kbps: 0, no_report_blocks: false, video_level: 0, audio: easyims::phone::sdp::Audio::ALL,
     };
     Dev { p: Phone::new(cfg, lab.now), n, seen: vec![] }
 }
@@ -139,7 +139,7 @@ fn a_call_answered_and_hung_up() {
     assert!(a.seen.contains(&Ev::Ringing { call }), "{:?}", a.seen);
     b.p.answer().unwrap();
     run(&mut lab, &mut [&mut a, &mut b], 1_000);
-    assert!(a.seen.iter().any(|e| matches!(e, Ev::Answered { call: c, codec } if *c == call && codec == "AMR-WB")), "{:?}", a.seen);
+    assert!(a.seen.iter().any(|e| matches!(e, Ev::Answered { call: c, codec } if *c == call && codec == if cfg!(feature = "evs") { "EVS" } else { "AMR-WB" })), "{:?}", a.seen);
     assert_eq!(a.p.call_state(), Some((call, CallState::Talking)));
     assert_eq!(b.p.call_state(), Some((theirs, CallState::Talking)));
     b.p.hang_up();
@@ -268,7 +268,7 @@ fn sound_both_ways() {
     run(&mut lab, &mut [&mut a, &mut b], 1_000);
     b.p.answer().unwrap();
     run(&mut lab, &mut [&mut a, &mut b], 500);
-    let tone = |f: f32, i: usize| -> [i16; 320] { std::array::from_fn(|k| ((((i * 320 + k) as f32) * f * std::f32::consts::TAU / 16000.0).sin() * 8000.0) as i16) };
+    let tone = |f: f32, i: usize| -> [i16; 640] { std::array::from_fn(|k| ((((i * 640 + k) as f32) * f * std::f32::consts::TAU / 32000.0).sin() * 8000.0) as i16) };
     let (mut heard_a, mut heard_b) = (vec![], vec![]);
     for i in 0..150 {
         a.p.send_audio(&tone(440.0, i));
@@ -279,24 +279,24 @@ fn sound_both_ways() {
     }
     // the strongest of a few frequencies in the last second: the other side's tone
     let strongest = |s: &[i16]| {
-        let s = &s[s.len() - 16000..];
+        let s = &s[s.len() - 32000..];
         [300.0f32, 440.0, 700.0, 1000.0, 1500.0].into_iter().max_by_key(|f| {
             let (mut re, mut im) = (0f64, 0f64);
             for (k, x) in s.iter().enumerate() {
-                let w = (k as f32 * f * std::f32::consts::TAU / 16000.0) as f64;
+                let w = (k as f32 * f * std::f32::consts::TAU / 32000.0) as f64;
                 re += *x as f64 * w.cos();
                 im += *x as f64 * w.sin();
             }
             (re * re + im * im) as u64
         }).unwrap()
     };
-    let loud = |s: &[i16]| s[s.len() - 16000..].iter().map(|x| (*x as i64).abs()).sum::<i64>() / 16000;
+    let loud = |s: &[i16]| s[s.len() - 32000..].iter().map(|x| (*x as i64).abs()).sum::<i64>() / 32000;
     assert!(loud(&heard_b) > 1000 && loud(&heard_a) > 1000, "{} {}", loud(&heard_b), loud(&heard_a));
     assert_eq!(strongest(&heard_b), 440.0);
     assert_eq!(strongest(&heard_a), 1000.0);
 }
 
-/// AMR (narrowband) when the other phone has nothing else: a tone survives 16 -> 8 -> 16 kHz.
+/// AMR (narrowband) when the other phone has nothing else: a tone survives 32 -> 8 -> 32 kHz.
 #[test]
 fn sound_over_amr_narrowband() {
     let (mut lab, sims) = Lab::new(&["1001", "1002"]);
@@ -314,7 +314,7 @@ fn sound_over_amr_narrowband() {
     // the test phone sends back whatever it gets: an echo through the relay
     let mut heard = vec![];
     for i in 0..100 {
-        let tone: [i16; 320] = std::array::from_fn(|k| ((((i * 320 + k) as f32) * 500.0 * std::f32::consts::TAU / 16000.0).sin() * 8000.0) as i16);
+        let tone: [i16; 640] = std::array::from_fn(|k| ((((i * 640 + k) as f32) * 500.0 * std::f32::consts::TAU / 32000.0).sin() * 8000.0) as i16);
         a.p.send_audio(&tone);
         run(&mut lab, &mut [&mut a], 20);
         b.pump(&mut lab);
@@ -328,11 +328,11 @@ fn sound_over_amr_narrowband() {
         run(&mut lab, &mut [&mut a], 0);
         heard.extend(a.p.take_audio());
     }
-    let last = &heard[heard.len() - 8000..];
+    let last = &heard[heard.len() - 16000..];
     let power = |f: f32| {
         let (mut re, mut im) = (0f64, 0f64);
         for (k, x) in last.iter().enumerate() {
-            let w = (k as f32 * f * std::f32::consts::TAU / 16000.0) as f64;
+            let w = (k as f32 * f * std::f32::consts::TAU / 32000.0) as f64;
             re += *x as f64 * w.cos();
             im += *x as f64 * w.sin();
         }

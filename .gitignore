@@ -5,3 +5,5 @@
 *.pcap
 # eSIM profiles hold Ki/OPc
 *.der
+# 3GPP's EVS code, fetched by evs/fetch.sh: not ours to publish
+/evs/3gpp

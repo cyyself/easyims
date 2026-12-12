@@ -53,6 +53,8 @@ pub struct Config {
     pub no_report_blocks: bool,
     /// The H.264 level we take and send at most (sdp::video_level); 0 for the usual.
     pub video_level: u8,
+    /// The audio codecs we offer and take.
+    pub audio: super::sdp::Audio,
 }
 
 pub type CallId = u32;
@@ -940,7 +942,7 @@ impl Phone {
             let ct = r.get("Content-Type").unwrap_or("").to_ascii_lowercase();
             if let Some(remote) = Remote::parse(&r.body, &ct) {
                 if c.codec.is_none() {
-                    c.codec = remote.choose();
+                    c.codec = remote.choose_among(self.cfg.audio);
                     c.stream = None;
                 }
                 c.target = remote.target().or(c.target);
@@ -1065,7 +1067,7 @@ impl Phone {
         }
         let ct = m.get("Content-Type").unwrap_or("").to_ascii_lowercase();
         let offer = if m.body.is_empty() { None } else { Remote::parse(&m.body, &ct) };
-        let codec = offer.as_ref().and_then(|r| r.choose());
+        let codec = offer.as_ref().and_then(|r| r.choose_among(self.cfg.audio));
         if offer.is_some() && codec.is_none() {
             return self.respond(&m, &o, 488, "Not Acceptable Here", Some(&tag), &[("Warning", "305 easyims-phone \"AMR or AMR-WB only\"".into())], None);
         }
@@ -1136,7 +1138,7 @@ impl Phone {
             true => vcodec.as_ref().filter(|_| c.v.want).map(|k| OursVideo { port: c.v.port, level, kbps, chosen: Some(k), direction: c.v.dir }),
             false => c.v.want.then_some(OursVideo { port: c.v.port, level, kbps, chosen: vcodec.as_ref(), direction: if c.v.camera { "sendrecv" } else { "recvonly" } }),
         };
-        let s = Ours { addr: me, port: c.rtp_port, session: c.session, version: c.version, chosen: chosen.as_ref(), preconditions: pre, direction, video, lines: &lines }.text();
+        let s = Ours { addr: me, port: c.rtp_port, session: c.session, version: c.version, chosen: chosen.as_ref(), audio: self.cfg.audio, preconditions: pre, direction, video, lines: &lines }.text();
         c.version += 1;
         s.into_bytes()
     }
@@ -1214,7 +1216,7 @@ impl Phone {
         if !m.body.is_empty() {
             let ct = m.get("Content-Type").unwrap_or("").to_ascii_lowercase();
             if let Some(r) = Remote::parse(&m.body, &ct) {
-                c.codec = r.choose();
+                c.codec = r.choose_among(self.cfg.audio);
                 c.target = r.target();
                 c.direction = mirror(&r.direction);
                 c.stream = None;
@@ -1254,7 +1256,7 @@ impl Phone {
         }
         let ct = m.get("Content-Type").unwrap_or("").to_ascii_lowercase();
         let r = Remote::parse(&m.body, &ct)?;
-        let codec = r.choose()?;
+        let codec = r.choose_among(self.cfg.audio)?;
         if r.ready {
             c.remote_ready = true;
         }
@@ -1423,7 +1425,7 @@ impl Phone {
         }
         let ct = r.get("Content-Type").unwrap_or("").to_ascii_lowercase();
         if let Some(remote) = Remote::parse(&r.body, &ct) {
-            if let Some(codec) = remote.choose().filter(|k| c.codec.as_ref() != Some(k)) {
+            if let Some(codec) = remote.choose_among(self.cfg.audio).filter(|k| c.codec.as_ref() != Some(k)) {
                 c.codec = Some(codec);
                 c.stream = None;
             }
@@ -1554,7 +1556,7 @@ impl Phone {
 
     // ---------------------------------------------------------------- sound
 
-    /// 20 ms of what we say (16 kHz). Sent if a call has media.
+    /// 20 ms of what we say (32 kHz). Sent if a call has media.
     pub fn send_audio(&mut self, pcm: &[i16; FRAME]) {
         let Some(c) = &mut self.call else { return };
         let (Some(codec), Some(target)) = (&c.codec, c.target) else { return };
@@ -1578,7 +1580,7 @@ impl Phone {
         if s.press(event) { Ok(()) } else { Err("the other phone doesn't take keypad tones".into()) }
     }
 
-    /// The next 20 ms to play (16 kHz): silence when there's nothing.
+    /// The next 20 ms to play (32 kHz): silence when there's nothing.
     pub fn take_audio(&mut self) -> [i16; FRAME] {
         match self.call.as_mut().and_then(|c| c.stream.as_mut()) {
             Some(s) => s.next(),
@@ -1827,7 +1829,7 @@ mod tests {
     use super::*;
 
     fn phone() -> Phone {
-        let cfg = Config { imsi: "001010000000001".into(), ki: [1; 16], opc: [2; 16], mnc_len: 2, sqn: [0; 32], smsc: "1000".into(), video_kbps: 0, no_report_blocks: false, video_level: 0 };
+        let cfg = Config { imsi: "001010000000001".into(), ki: [1; 16], opc: [2; 16], mnc_len: 2, sqn: [0; 32], smsc: "1000".into(), video_kbps: 0, no_report_blocks: false, video_level: 0, audio: crate::phone::sdp::Audio::ALL };
         Phone::new(cfg, 0)
     }
 

@@ -90,7 +90,7 @@ impl World {
     }
 
     fn dev(&self, lab: usize, s: &ue::sim::Sim, n: u8) -> Dev {
-        let cfg = Config { imsi: s.imsi.clone(), ki: s.ki.clone().try_into().unwrap(), opc: s.opc.clone().try_into().unwrap(), mnc_len: 2, sqn: [0; 32], smsc: easyims::config::SMS_CENTRE.into(), video_kbps: 0, no_report_blocks: false, video_level: 0 };
+        let cfg = Config { imsi: s.imsi.clone(), ki: s.ki.clone().try_into().unwrap(), opc: s.opc.clone().try_into().unwrap(), mnc_len: 2, sqn: [0; 32], smsc: easyims::config::SMS_CENTRE.into(), video_kbps: 0, no_report_blocks: false, video_level: 0, audio: easyims::phone::sdp::Audio::ALL };
         Dev { p: Phone::new(cfg, self.labs[lab].now), lab, n, seen: vec![] }
     }
 
@@ -161,7 +161,7 @@ fn calls_between_servers_with_sound() {
     b.p.answer().unwrap();
     w.run(&mut [&mut a, &mut b], 500);
     assert_eq!(a.p.call_state(), Some((call, CallState::Talking)));
-    let tone = |f: f32, i: usize| -> [i16; 320] { std::array::from_fn(|k| ((((i * 320 + k) as f32) * f * std::f32::consts::TAU / 16000.0).sin() * 8000.0) as i16) };
+    let tone = |f: f32, i: usize| -> [i16; 640] { std::array::from_fn(|k| ((((i * 640 + k) as f32) * f * std::f32::consts::TAU / 32000.0).sin() * 8000.0) as i16) };
     let (mut heard_a, mut heard_b) = (vec![], vec![]);
     for i in 0..100 {
         a.p.send_audio(&tone(440.0, i));
@@ -171,10 +171,10 @@ fn calls_between_servers_with_sound() {
         heard_a.extend(a.p.take_audio());
     }
     let power = |s: &[i16], f: f32| {
-        let s = &s[s.len() - 8000..];
+        let s = &s[s.len() - 16000..];
         let (mut re, mut im) = (0f64, 0f64);
         for (k, x) in s.iter().enumerate() {
-            let w = (k as f32 * f * std::f32::consts::TAU / 16000.0) as f64;
+            let w = (k as f32 * f * std::f32::consts::TAU / 32000.0) as f64;
             re += *x as f64 * w.cos();
             im += *x as f64 * w.sin();
         }
@@ -251,7 +251,7 @@ fn a_phone_moves_between_servers() {
     // it goes without a word (out of Wi-Fi range), and comes back on west with its SIM
     let Some(Ev::Sqn(sqn)) = a.seen.iter().rev().find(|e| matches!(e, Ev::Sqn(_))).cloned() else { panic!() };
     let s = &sims[0];
-    let cfg = Config { imsi: s.imsi.clone(), ki: s.ki.clone().try_into().unwrap(), opc: s.opc.clone().try_into().unwrap(), mnc_len: 2, sqn, smsc: easyims::config::SMS_CENTRE.into(), video_kbps: 0, no_report_blocks: false, video_level: 0 };
+    let cfg = Config { imsi: s.imsi.clone(), ki: s.ki.clone().try_into().unwrap(), opc: s.opc.clone().try_into().unwrap(), mnc_len: 2, sqn, smsc: easyims::config::SMS_CENTRE.into(), video_kbps: 0, no_report_blocks: false, video_level: 0, audio: easyims::phone::sdp::Audio::ALL };
     let mut moved = Dev { p: Phone::new(cfg, w.labs[1].now), lab: 1, n: 1, seen: vec![] };
     w.run(&mut [&mut c], 200_000); // east's tunnel for the old one times out
     w.run(&mut [&mut moved, &mut c], 3_000);

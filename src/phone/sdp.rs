@@ -15,6 +15,44 @@ pub struct Codec {
     pub dtmf: Option<u8>,
     /// Their fmtp, echoed in our answer (RFC 4867 8.3.1: mode-set and octet-align must match).
     pub fmtp: String,
+    /// EVS instead of AMR (wb is then true: its RTP clock is 16 kHz).
+    pub evs: Option<Evs>,
+}
+
+/// The audio codecs a phone may use: each one on unless its settings turn it off.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Audio {
+    /// Only in a phone built with EVS.
+    pub evs: bool,
+    pub amr_wb: bool,
+    pub amr: bool,
+}
+
+impl Audio {
+    pub const ALL: Audio = Audio { evs: cfg!(feature = "evs"), amr_wb: true, amr: true };
+    /// The names a phone may have (EVS only when built with it), best first.
+    pub const NAMES: &'static [&'static str] = if cfg!(feature = "evs") { &["EVS", "AMR-WB", "AMR"] } else { &["AMR-WB", "AMR"] };
+
+    /// All but those named ("EVS", "AMR-WB", "AMR").
+    pub fn without(off: &[String]) -> Audio {
+        let on = |n: &str| !off.iter().any(|o| o.eq_ignore_ascii_case(n));
+        Audio { evs: Audio::ALL.evs && on("EVS"), amr_wb: on("AMR-WB"), amr: on("AMR") }
+    }
+
+    pub fn any(&self) -> bool {
+        self.evs || self.amr_wb || self.amr
+    }
+}
+
+/// How we send EVS, within what the other side allows (TS 26.445 A.3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Evs {
+    /// Bit rate (bit/s).
+    pub rate: u32,
+    /// Bandwidth: 0 NB, 1 WB, 2 SWB, 3 FB.
+    pub bw: u8,
+    /// They take header-full payloads only (hf-only=1).
+    pub hf_only: bool,
 }
 
 impl Codec {
@@ -22,8 +60,69 @@ impl Codec {
         if self.wb { 16000 } else { 8000 }
     }
     pub fn name(&self) -> &'static str {
-        if self.wb { "AMR-WB" } else { "AMR" }
+        match (&self.evs, self.wb) {
+            (Some(_), _) => "EVS",
+            (None, true) => "AMR-WB",
+            (None, false) => "AMR",
+        }
     }
+}
+
+/// The EVS primary rates we send at (5.9 is source-controlled VBR, which we don't run).
+const EVS_RATES: [u32; 11] = [7200, 8000, 9600, 13200, 16400, 24400, 32000, 48000, 64000, 96000, 128000];
+/// The payload type we offer EVS on.
+const EVS_PT: u8 = 106;
+/// Up to super-wideband: our sound is 32 kHz.
+const EVS_MAX_BW: u8 = 2;
+
+/// Whether an EVS rate carries a bandwidth (TS 26.445 Table 1).
+fn evs_supports(rate: u32, bw: u8) -> bool {
+    match bw {
+        0 => rate <= 24400,
+        1 => true,
+        2 => rate >= 9600,
+        _ => rate >= 16400,
+    }
+}
+
+/// A bandwidth or range of them ("wb", "nb-swb") as numbers.
+fn evs_bw_range(v: &str) -> Option<(u8, u8)> {
+    let one = |s: &str| ["nb", "wb", "swb", "fb"].iter().position(|b| *b == s.trim()).map(|i| i as u8);
+    match v.split_once('-') {
+        Some((a, b)) => Some((one(a)?, one(b)?)),
+        None => one(v).map(|x| (x, x)),
+    }
+}
+
+/// A bit rate or range of them in kbit/s ("13.2", "5.9-24.4") as bit/s.
+fn evs_br_range(v: &str) -> Option<(u32, u32)> {
+    let one = |s: &str| s.trim().parse::<f64>().ok().map(|k| (k * 1000.0).round() as u32);
+    match v.split_once('-') {
+        Some((a, b)) => Some((one(a)?, one(b)?)),
+        None => one(v).map(|x| (x, x)),
+    }
+}
+
+/// How to send EVS to someone with this fmtp: 13.2 kbit/s if they take it (what phones use),
+/// else the best they allow up to 24.4, else the least; as wide as they take, up to SWB.
+fn evs_choice(fmtp: &str) -> Option<Evs> {
+    let p = |n: &str| fmtp.split(';').find_map(|x| x.trim().strip_prefix(n).map(|v| v.trim().to_string()));
+    let (lo, hi) = match p("br-recv=").or_else(|| p("br=")) {
+        Some(v) => evs_br_range(&v)?,
+        None => (5900, 128000),
+    };
+    let allowed: Vec<u32> = EVS_RATES.iter().copied().filter(|r| (lo..=hi).contains(r)).collect();
+    let rate = if allowed.contains(&13200) {
+        13200
+    } else {
+        allowed.iter().copied().filter(|r| *r <= 24400).max().or(allowed.first().copied())?
+    };
+    let (bw_lo, bw_hi) = match p("bw-recv=").or_else(|| p("bw=")) {
+        Some(v) => evs_bw_range(&v)?,
+        None => (0, 3),
+    };
+    let bw = (bw_lo..=bw_hi.min(EVS_MAX_BW)).rev().find(|b| evs_supports(rate, *b))?;
+    Some(Evs { rate, bw, hf_only: p("hf-only=").as_deref() == Some("1") })
 }
 
 /// An m= line as it was offered: answers keep every one, in order (RFC 3264 6).
@@ -149,10 +248,22 @@ impl Remote {
 
     /// The first format of theirs that we can speak.
     pub fn choose(&self) -> Option<Codec> {
+        self.choose_among(Audio::ALL)
+    }
+
+    /// The first format of theirs that we can speak and is turned on.
+    pub fn choose_among(&self, audio: Audio) -> Option<Codec> {
         let dtmf = |rate: u32| self.formats.iter().find(|f| f.1.eq_ignore_ascii_case("telephone-event") && f.2 == rate).map(|f| f.0);
         for (pt, name, rate, fmtp) in &self.formats {
+            if audio.evs && name.eq_ignore_ascii_case("EVS") && *rate == 16000 {
+                match evs_choice(fmtp) {
+                    Some(evs) => return Some(Codec { wb: true, pt: *pt, octet_align: false, mode: 0, dtmf: dtmf(16000), fmtp: fmtp.clone(), evs: Some(evs) }),
+                    None => continue,
+                }
+            }
             let wb = name.eq_ignore_ascii_case("AMR-WB") && *rate == 16000;
-            if !wb && !(name.eq_ignore_ascii_case("AMR") && *rate == 8000) {
+            let nb = name.eq_ignore_ascii_case("AMR") && *rate == 8000;
+            if !(wb && audio.amr_wb || nb && audio.amr) {
                 continue;
             }
             let p = |n: &str| param(fmtp, n);
@@ -173,7 +284,7 @@ impl Remote {
                 }
                 None => want,
             };
-            return Some(Codec { wb, pt: *pt, octet_align, mode, dtmf: dtmf(*rate), fmtp: fmtp.clone() });
+            return Some(Codec { wb, pt: *pt, octet_align, mode, dtmf: dtmf(*rate), fmtp: fmtp.clone(), evs: None });
         }
         None
     }
@@ -320,6 +431,8 @@ pub struct Ours<'a> {
     pub version: u64,
     /// None in an offer.
     pub chosen: Option<&'a Codec>,
+    /// The codecs an offer has.
+    pub audio: Audio,
     /// Preconditions, when the offer used them. Over Wi-Fi ours are always ready.
     pub preconditions: Option<bool>,
     pub direction: &'a str,
@@ -384,17 +497,44 @@ impl Ours<'_> {
         };
         match self.chosen {
             None => {
-                s += &format!("m=audio {} RTP/AVP 104 102 110 108 105 100\r\nb=AS:41\r\n", self.port);
-                s += &fmt(104, true, false, None);
-                s += &fmt(102, true, true, None);
-                s += &fmt(110, false, false, None);
-                s += &fmt(108, false, true, None);
-                s += "a=rtpmap:105 telephone-event/16000\r\na=fmtp:105 0-15\r\na=rtpmap:100 telephone-event/8000\r\na=fmtp:100 0-15\r\n";
+                // what's turned on, best first: EVS, AMR-WB, AMR; keys at each clock rate
+                let a = self.audio;
+                let (mut pts, mut maps) = (vec![], String::new());
+                if a.evs {
+                    pts.push(EVS_PT);
+                    maps += &format!("a=rtpmap:{EVS_PT} EVS/16000\r\na=fmtp:{EVS_PT} br=5.9-24.4;bw=nb-swb;max-red=0\r\n");
+                }
+                if a.amr_wb {
+                    pts.extend([104, 102]);
+                    maps += &fmt(104, true, false, None);
+                    maps += &fmt(102, true, true, None);
+                }
+                if a.amr {
+                    pts.extend([110, 108]);
+                    maps += &fmt(110, false, false, None);
+                    maps += &fmt(108, false, true, None);
+                }
+                if a.evs || a.amr_wb {
+                    pts.push(105);
+                    maps += "a=rtpmap:105 telephone-event/16000\r\na=fmtp:105 0-15\r\n";
+                }
+                if a.amr {
+                    pts.push(100);
+                    maps += "a=rtpmap:100 telephone-event/8000\r\na=fmtp:100 0-15\r\n";
+                }
+                let pts: Vec<String> = pts.iter().map(|p| p.to_string()).collect();
+                // EVS up to 24.4 kbit/s with RTP, UDP and IPv6: 42
+                s += &format!("m=audio {} RTP/AVP {}\r\nb=AS:{}\r\n{maps}", self.port, pts.join(" "), if a.evs { 42 } else { 41 });
             }
             Some(c) => {
                 let dtmf = c.dtmf.map(|d| format!(" {d}")).unwrap_or_default();
-                s += &format!("m=audio {} RTP/AVP {}{dtmf}\r\nb=AS:41\r\n", self.port, c.pt);
-                if c.fmtp.is_empty() {
+                s += &format!("m=audio {} RTP/AVP {}{dtmf}\r\nb=AS:{}\r\n", self.port, c.pt, if c.evs.is_some() { 42 } else { 41 });
+                if c.evs.is_some() {
+                    s += &format!("a=rtpmap:{} EVS/16000\r\n", c.pt);
+                    if !c.fmtp.is_empty() {
+                        s += &format!("a=fmtp:{} {}\r\n", c.pt, c.fmtp);
+                    }
+                } else if c.fmtp.is_empty() {
                     s += &fmt(c.pt, c.wb, c.octet_align, None);
                 } else {
                     s += &format!("a=rtpmap:{} {}/{}/1\r\na=fmtp:{} {}\r\n", c.pt, c.name(), c.rate(), c.pt, c.fmtp);
@@ -450,7 +590,7 @@ mod tests {
         assert_eq!(r.target().unwrap().1, 30000);
         let c = r.choose().unwrap();
         assert_eq!((c.wb, c.pt, c.octet_align, c.mode, c.dtmf), (true, 116, false, 2, Some(111)));
-        let ours = Ours { addr: "2001:db8::2".parse().unwrap(), port: 4000, session: 1, version: 1, chosen: Some(&c), preconditions: Some(false), direction: "sendrecv", video: None, lines: &r.lines };
+        let ours = Ours { addr: "2001:db8::2".parse().unwrap(), port: 4000, session: 1, version: 1, chosen: Some(&c), audio: Audio::ALL, preconditions: Some(false), direction: "sendrecv", video: None, lines: &r.lines };
         let back = Remote::parse(ours.text().as_bytes(), "application/sdp").unwrap();
         assert_eq!(back.choose().unwrap().pt, 116);
         assert!(back.ready);
@@ -470,7 +610,7 @@ mod tests {
         assert_eq!(k, VideoCodec { pt: 103, fmtp: "profile-level-id=42C01E;packetization-mode=1".into(), level: 30, fb: vec!["nack pli".into(), "ccm fir".into(), "ccm tmmbr".into()], cvo: Some(4) });
         assert_eq!(k.picture().0, 640);
         let c = r.choose().unwrap();
-        let answer = |video: Option<OursVideo>| Ours { addr: "2001:db8::2".parse().unwrap(), port: 4000, session: 1, version: 1, chosen: Some(&c), preconditions: Some(true), direction: "sendrecv", video, lines: &r.lines }.text();
+        let answer = |video: Option<OursVideo>| Ours { addr: "2001:db8::2".parse().unwrap(), port: 4000, session: 1, version: 1, chosen: Some(&c), audio: Audio::ALL, preconditions: Some(true), direction: "sendrecv", video, lines: &r.lines }.text();
         let yes = answer(Some(OursVideo { port: 4002, level: VIDEO_LEVEL, kbps: VIDEO_KBPS, chosen: Some(&k), direction: "recvonly" }));
         let m: Vec<&str> = yes.lines().filter(|l| l.starts_with("m=")).collect();
         assert_eq!(m, ["m=audio 4000 RTP/AVP 116 111", "m=video 4002 RTP/AVP 103", "m=text 0 RTP/AVP 98"]);
@@ -489,11 +629,71 @@ mod tests {
     }
 
     #[test]
+    fn evs_rates_and_bandwidths() {
+        let e = |f: &str| evs_choice(f).map(|e| (e.rate, e.bw, e.hf_only));
+        // what phones offer: 13.2 at the widest we have
+        assert_eq!(e("br=5.9-24.4;bw=nb-swb;max-red=0"), Some((13200, 2, false)));
+        assert_eq!(e(""), Some((13200, 2, false)));
+        assert_eq!(e("br=13.2-24.4;bw=wb-fb;hf-only=1"), Some((13200, 2, true)));
+        assert_eq!(e("bw=wb"), Some((13200, 1, false)));
+        // what they receive, over what both send
+        assert_eq!(e("br=5.9-24.4;br-recv=9.6;bw=swb;bw-recv=wb"), Some((9600, 1, false)));
+        // 13.2 not allowed: the best up to 24.4, else the least
+        assert_eq!(e("br=16.4-24.4"), Some((24400, 2, false)));
+        assert_eq!(e("br=32-64"), Some((32000, 2, false)));
+        // narrowband can't go past 24.4, nor SWB below 9.6
+        assert_eq!(e("br=32;bw=nb"), None);
+        assert_eq!(e("br=7.2;bw=nb-swb"), Some((7200, 1, false)));
+        assert_eq!(e("br=5.9"), None, "VBR only");
+        assert_eq!(e("bw=fb"), None, "full band only");
+        assert_eq!(e("br=x"), None);
+    }
+
+    /// Codecs turned off are neither offered nor taken.
+    #[test]
+    fn codecs_turned_off() {
+        let offer = |a: Audio| {
+            let t = Ours { addr: "2001:db8::2".parse().unwrap(), port: 4000, session: 1, version: 1, chosen: None, audio: a, preconditions: None, direction: "sendrecv", video: None, lines: &[] }.text();
+            t.lines().find(|l| l.starts_with("m=audio")).unwrap().to_string()
+        };
+        let all = if cfg!(feature = "evs") { "m=audio 4000 RTP/AVP 106 104 102 110 108 105 100" } else { "m=audio 4000 RTP/AVP 104 102 110 108 105 100" };
+        assert_eq!(offer(Audio::ALL), all);
+        assert_eq!(offer(Audio::without(&["evs".into(), "AMR-WB".into()])), "m=audio 4000 RTP/AVP 110 108 100");
+        assert_eq!(offer(Audio::without(&["AMR".into()])), all.replace(" 110 108", "").replace(" 100", ""));
+        assert!(!Audio::without(&["EVS".into(), "AMR-WB".into(), "AMR".into()]).any());
+        assert_eq!(Audio::without(&["EVS".into()]).any(), true);
+        // their AMR-WB and AMR: what we take
+        let theirs = "v=0\r\no=- 1 1 IN IP6 2001:db8::9\r\ns=-\r\nc=IN IP6 2001:db8::9\r\nt=0 0\r\nm=audio 5000 RTP/AVP 116 118 97\r\na=rtpmap:116 EVS/16000\r\na=rtpmap:118 AMR-WB/16000\r\na=rtpmap:97 AMR/8000\r\n";
+        let r = Remote::parse(theirs.as_bytes(), "application/sdp").unwrap();
+        let pick = |off: &[&str]| r.choose_among(Audio::without(&off.iter().map(|x| x.to_string()).collect::<Vec<_>>())).map(|c| c.pt);
+        assert_eq!(pick(&[]), Some(if cfg!(feature = "evs") { 116 } else { 118 }));
+        assert_eq!(pick(&["EVS"]), Some(118));
+        assert_eq!(pick(&["EVS", "AMR-WB"]), Some(97));
+        assert_eq!(pick(&["EVS", "AMR"]), Some(118));
+        assert_eq!(pick(&["EVS", "AMR-WB", "AMR"]), None);
+    }
+
+    /// An EVS offer gets EVS back, with its fmtp, when the phone has it; else AMR-WB.
+    #[test]
+    fn answers_evs() {
+        let offer = "v=0\r\no=- 1 1 IN IP6 2001:db8::9\r\ns=-\r\nc=IN IP6 2001:db8::9\r\nt=0 0\r\nm=audio 5000 RTP/AVP 116 118 100\r\na=rtpmap:116 EVS/16000\r\na=fmtp:116 br=5.9-24.4;bw=nb-swb;max-red=0\r\na=rtpmap:118 AMR-WB/16000\r\na=fmtp:118 mode-change-capability=2;max-red=0\r\na=rtpmap:100 telephone-event/16000\r\n";
+        let c = Remote::parse(offer.as_bytes(), "application/sdp").unwrap().choose().unwrap();
+        if !cfg!(feature = "evs") {
+            assert_eq!((c.pt, c.name()), (118, "AMR-WB"));
+            return;
+        }
+        assert_eq!((c.pt, c.name(), c.evs.clone().unwrap().rate, c.dtmf), (116, "EVS", 13200, Some(100)));
+        let ours = Ours { addr: "2001:db8::2".parse().unwrap(), port: 4000, session: 1, version: 1, chosen: Some(&c), audio: Audio::ALL, preconditions: None, direction: "sendrecv", video: None, lines: &[] };
+        let t = ours.text();
+        assert!(t.contains("m=audio 4000 RTP/AVP 116 100\r\nb=AS:42\r\na=rtpmap:116 EVS/16000\r\na=fmtp:116 br=5.9-24.4;bw=nb-swb;max-red=0\r\n"), "{t}");
+    }
+
+    #[test]
     fn offers_video() {
-        let ours = Ours { addr: "2001:db8::2".parse().unwrap(), port: 4000, session: 1, version: 1, chosen: None, preconditions: None, direction: "sendrecv", video: Some(OursVideo { port: 4002, level: VIDEO_LEVEL, kbps: 512, chosen: None, direction: "sendrecv" }), lines: &[] };
+        let ours = Ours { addr: "2001:db8::2".parse().unwrap(), port: 4000, session: 1, version: 1, chosen: None, audio: Audio::ALL, preconditions: None, direction: "sendrecv", video: Some(OursVideo { port: 4002, level: VIDEO_LEVEL, kbps: 512, chosen: None, direction: "sendrecv" }), lines: &[] };
         assert!(ours.text().contains("m=video 4002 RTP/AVP 112\r\nb=AS:512\r\n"), "the most video we take");
         let r = Remote::parse(ours.text().as_bytes(), "application/sdp").unwrap();
-        assert_eq!(r.choose().unwrap().pt, 104);
+        assert_eq!(r.choose().unwrap().pt, if cfg!(feature = "evs") { EVS_PT } else { 104 });
         let v = r.video.unwrap();
         assert_eq!((v.port, v.choose_video().unwrap().level, v.cvo), (4002, 0x1e, Some(CVO_ID)));
         // a higher level from them is answered with ours, both in the fmtp and as what we send

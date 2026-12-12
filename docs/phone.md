@@ -40,7 +40,8 @@ Phone (sans-IO state machine)               src/phone/engine.rs   registration, 
 - **Registration:** IMS-AKA (AKAv1-MD5) with sec-agree (hmac-sha-1-96 with aes-cbc or null). Refreshed at half the granted time; a 401 starts a new challenge and new inner SAs. The phone number comes from P-Associated-URI.
 - **SIP transport:** UDP, or TCP for messages over 1300 bytes (RFC 3261 18.1.1); requests from the network are accepted on both.
 - **Calls:** one at a time; another incoming call is busy (486). PRACK for reliable provisional responses. As callee it supports preconditions (RFC 3312), because IMS phones often require them: on Wi-Fi our local resources are always ready. As caller it doesn't offer them. Re-INVITE and UPDATE get the same media. CANCEL and BYE both ways. In a call, **Mute** silences the microphone (packets still flow, so the call doesn't look dead), and **Keypad** sends 0-9, * and # as RFC 4733 telephone-events in place of speech, 100 ms each, when the other side offered telephone-event; typing digits does the same.
-- **Audio:** 20 ms frames, a jitter buffer of 60 ms that grows to 200 ms when packets are late, loss concealment by the codec. Microphone and speaker are the browser's: the page sends 20 ms frames of 16 kHz sound over a WebSocket and plays what comes back, resampled in an AudioWorklet. So the browser follows headsets and default devices changing mid-call, and cancels echo. A call has sound only while the phone's page is open; with it open in several tabs, the newest one has the sound. A call that starts without a click in the page (from the command line, say) may need a tap on **Tap here for sound**, since browsers play sound only after one.
+- **Codecs:** EVS (in a phone built with it, below), AMR-WB and AMR, offered in that order; the other phone picks. Answering, the phone takes the first of the other phone's that it has. Settings, **Voice**, turns each off: with only AMR on, a call is narrowband, as with a phone that has nothing else. EVS (TS 26.445): compact payloads, header-full when the other side asks for `hf-only=1` or sends them; 13.2 kbit/s when the other side allows it (else the best it allows up to 24.4), and as wide as it takes, up to super-wideband; no DTX, no channel-aware mode. AMR-WB at 12.65 kbit/s and AMR at 12.2, within their `mode-set`.
+- **Audio:** 20 ms frames, a jitter buffer of 60 ms that grows to 200 ms when packets are late, loss concealment by the codec. Sound inside the phone is 32 kHz, which EVS takes as it is; for AMR-WB (16 kHz) and AMR (8 kHz) it's halved and doubled through a half-band filter. Microphone and speaker are the browser's: the page sends 20 ms frames of 32 kHz sound over a WebSocket and plays what comes back, resampled in an AudioWorklet. So the browser follows headsets and default devices changing mid-call, and cancels echo. A call has sound only while the phone's page is open; with it open in several tabs, the newest one has the sound. A call that starts without a click in the page (from the command line, say) may need a tap on **Tap here for sound**, since browsers play sound only after one.
 - **Video:** H.264 (RFC 6184, packetization-mode 1), one video stream beside the audio. The browser does the pictures: it takes the camera, encodes and decodes with WebCodecs, and swaps access units with the phone over a second WebSocket. The phone only cuts them into packets of at most 1100 bytes (well inside the tunnel's 1280) and puts theirs back together. It offers Constrained Baseline at level 3.0, and answers with no more than that, so the other phone sends at most 720x576; at 3.1 a Xiaomi (Snapdragon 8 Gen 2) sent 1280x720 at 30 fps, and its encoder jammed for good after 16 dropped camera frames, 20 to 60 s into each call. It sends within the level the other side asks for: 640x480 at 15 frames a second, less at lower levels. A lost packet means no pictures until the next keyframe, which it asks for with an RTCP PLI; when the other side asks (PLI or FIR) the page sends one, and one every 4 seconds anyway. It takes the 3GPP orientation extension (CVO) and turns their pictures upright.
   - **Video calls:** **Video call** on the keypad offers video. An incoming video call can be answered with video or without; without, the video is refused, in the answer or, if an answer went early with preconditions, in a re-INVITE once the call is up.
   - **In a call:** **Video** and **Stop video** turn our camera on and off with a re-INVITE (sending, or only receiving). On adds video to a voice call. When the other side adds video, its pictures are shown at once, but our camera stays off until **Video** is tapped.
@@ -65,6 +66,17 @@ cargo build --release --features phone --bin easyims-phone
 
 No sound or video libraries are needed on any system: the browser asks for the microphone the first time a call starts, and for the camera the first time it's to send video. Video needs a browser with WebCodecs and an H.264 encoder, such as a current Chrome, Edge, Safari or Firefox.
 
+### EVS
+
+EVS is off unless it's asked for. easyims doesn't include it: its code is 3GPP's reference code (TS 26.442, ETSI's copyright, and EVS is covered by patents), so check its licence before giving builds to anyone. `evs/fetch.sh` downloads a pinned release from 3GPP (checking its SHA-256) into `evs/3gpp`, which git ignores; the build compiles it with a C compiler:
+
+```
+evs/fetch.sh
+cargo build --release --features evs --bin easyims-phone
+```
+
+`EVS_SRC=/path/to/c-code` uses a copy of your own instead. Without either, `--features evs` stops with a message saying so; builds without it, and the releases, have no EVS. `cargo test -p evs` checks the codec; its encoder and decoder give the same bits and samples as 3GPP's own `EVS_cod` and `EVS_dec` at 7.2 to 64 kbit/s, wideband and super-wideband.
+
 `easyims-phone start --no-browser` starts it without opening a page, for starting at login.
 
 The SIM and ePDG can be given on the command line instead of in the page, and are saved like the page's settings:
@@ -77,7 +89,7 @@ Or take the SIM from an eSIM profile package, such as `easyims sim esim` writes:
 
 ## Testing
 
-- The engine against the easyims core in-process: register, call both ways, sound in both directions through AMR-WB and AMR, hang-ups, texts both ways (long and Unicode), lost packets, tunnel restart. Video calls: pictures both ways through the server's relay, keyframe requests, video added to a voice call and taken away, a video call answered without video (also after an early answer, against the test phone).
+- The engine against the easyims core in-process: register, call both ways, sound in both directions through AMR-WB and AMR (and EVS, built with it), hang-ups, texts both ways (long and Unicode), lost packets, tunnel restart. Video calls: pictures both ways through the server's relay, keyframe requests, video added to a voice call and taken away, a video call answered without video (also after an early answer, against the test phone).
 - Against the test phone in `tests/ue/`, which behaves like an IMS phone: preconditions, PRACK, UPDATE, reliable 180 with an answer.
 - The real runner against a real easyims on localhost.
 - The codecs against vectors from the C reference.

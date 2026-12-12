@@ -36,9 +36,12 @@ x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 
 # The phone's sound and its settings folder. The server never needs them.
 directories = { version = "6.0.0", optional = true }
+# EVS for the phone: 3GPP's C code, fetched by evs/fetch.sh, not part of easyims
+evs = { path = "evs", optional = true }
 
 [features]
 phone = ["dep:directories"]
+evs = ["phone", "dep:evs"]
 
 [[bin]]
 name = "easyims"

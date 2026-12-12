@@ -743,6 +743,18 @@ function fillForm() {
   for (const k of ["imsi", "epdg", "ike_port", "natt_port", "smsc"]) form.elements[k].value = s[k];
   form.elements.mnc_len.value = String(s.mnc_len);
   form.elements.video_size.value = s.video_size || "640x480";
+  const box = $("codecs");
+  box.replaceChildren(...(s.codecs || []).map(([name, on]) => {
+    const l = document.createElement("label");
+    l.className = "check";
+    const c = document.createElement("input");
+    c.type = "checkbox";
+    c.name = "codec";
+    c.value = name;
+    c.checked = on;
+    l.append(c, " " + name);
+    return l;
+  }));
   form.elements.epdg.placeholder = s.epdg_home || "name or address";
   $("epdg-home").textContent = s.epdg_home ? `Leave it empty for ${s.epdg_home}, the home network's by name (from the IMSI).` : "Leave it empty for the home network's: its name comes from the IMSI.";
   form.elements.ki.placeholder = s.has_keys ? "Saved · type to replace" : "32 hex digits";
@@ -756,6 +768,7 @@ form.addEventListener("submit", async (e) => {
     imsi: f.imsi.value, ki: f.ki.value, opc: f.opc.value, epdg: f.epdg.value, smsc: f.smsc.value,
     ike_port: +f.ike_port.value, natt_port: +f.natt_port.value, mnc_len: +f.mnc_len.value,
     video_size: f.video_size.value,
+    codecs: [...form.querySelectorAll('input[name="codec"]')].filter((c) => c.checked).map((c) => c.value),
   };
   try {
     show(await api("settings", body));

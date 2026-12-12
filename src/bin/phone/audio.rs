@@ -1,5 +1,5 @@
 //! Call audio through the page. The browser has the microphone and the speaker: it copes with
-//! headsets coming and going, and cancels echo. It sends 20 ms frames of 16 kHz sound (320
+//! headsets coming and going, and cancels echo. It sends 20 ms frames of 32 kHz sound (640
 //! samples, little-endian i16) over a WebSocket, and plays the frames that come back. The
 //! newest page to connect is the one that's heard; an older one is let go.
 

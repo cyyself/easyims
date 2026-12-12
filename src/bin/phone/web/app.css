@@ -185,6 +185,9 @@ label, .field { display: grid; gap: 6px; font-size: 13px; color: var(--muted); f
 /* a file picker that looks like the other buttons */
 label.file { display: inline-block; justify-self: start; cursor: pointer; color: var(--text); font-size: 14px; }
 label.file input { display: none; }
+.codecs { display: flex; gap: 18px; flex-wrap: wrap; }
+label.check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; color: var(--text); font-size: 14px; }
+label.check input { width: auto; margin: 0; }
 .danger { background: transparent; color: var(--red); margin-left: auto; }
 
 /* call */
