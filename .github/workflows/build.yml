@@ -1,6 +1,6 @@
 # Tests, and builds:
-#   easyims-phone for Linux (x86_64, arm64), macOS (one universal binary) and Windows (x86_64);
-#   the easyims server for Linux (x86_64, arm64).
+#   easyims-phone for Linux (x86_64, aarch64), macOS (one universal binary) and Windows (x86_64);
+#   the easyims server for Linux (x86_64, aarch64).
 # Linux binaries are static (musl, built with cargo-zigbuild), so they run on any distribution.
 # Every run keeps them as artifacts; a pushed tag v* puts them on a GitHub release too.
 name: build
@@ -40,7 +40,7 @@ jobs:
         include:
           - arch: x86_64
             target: x86_64-unknown-linux-musl
-          - arch: arm64
+          - arch: aarch64
             target: aarch64-unknown-linux-musl
     runs-on: ubuntu-latest
     steps:
