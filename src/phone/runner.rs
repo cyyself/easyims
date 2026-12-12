@@ -179,11 +179,14 @@ fn run(
                     // say so once, not for every packet
                     let why = e.to_string();
                     if send_error.as_deref() != Some(why.as_str()) {
-                        let hint = if cfg!(target_os = "macos") && e.raw_os_error() == Some(libc::EHOSTUNREACH) {
+                        #[cfg(target_os = "macos")]
+                        let hint = if e.raw_os_error() == Some(libc::EHOSTUNREACH) {
                             " (on macOS, the app it was started from may need Local Network permission: System Settings, Privacy & Security, Local Network)"
                         } else {
                             ""
                         };
+                        #[cfg(not(target_os = "macos"))]
+                        let hint = "";
                         report(Report::Event(Event::Status(format!("can't send to {to}: {why}{hint}"))));
                         send_error = Some(why);
                     }
