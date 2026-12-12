@@ -1,7 +1,8 @@
-//! The page and its API, on 127.0.0.1 only.
+//! The page and its API, on 127.0.0.1 unless `--listen` says otherwise.
 //!
 //! Every API call needs the token from the address the program prints, in an `X-Token`
-//! header. Hosts other than 127.0.0.1 and localhost are refused (against DNS rebinding), and
+//! header. On 127.0.0.1, hosts other than 127.0.0.1 and localhost are refused (against DNS
+//! rebinding); listening for other computers, any name will do, and the token is the lock. And
 //! writes must be JSON, which other sites can't send without asking first. The page never sees
 //! Ki or OPc. Call audio and video are WebSockets (see audio.rs and video.rs), with the token in
 //! their addresses.
@@ -68,7 +69,15 @@ pub fn read_request(s: &mut TcpStream) -> Option<Request> {
     Some(Request { method, path, query, headers, body })
 }
 
+thread_local! {
+    /// The Host of the request this thread answers, for the page's WebSockets in its CSP.
+    static HOST: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
 fn respond(s: &mut TcpStream, code: u16, kind: &str, body: &[u8]) {
+    let host = HOST.with(|h| h.borrow().clone());
+    // the page's own WebSockets only; the host was checked, or is a name of ours by the token
+    let ws: String = host.chars().filter(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(*c)).collect();
     let reason = match code {
         200 => "OK",
         400 => "Bad Request",
@@ -77,7 +86,7 @@ fn respond(s: &mut TcpStream, code: u16, kind: &str, body: &[u8]) {
         _ => "Error",
     };
     let head = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; img-src 'self' data:; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; frame-ancestors 'none'\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; img-src 'self' data:; connect-src 'self' ws://{ws}; frame-ancestors 'none'\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = s.write_all(head.as_bytes());
@@ -92,7 +101,8 @@ fn error(s: &mut TcpStream, code: u16, why: &str) {
     respond(s, code, "application/json", serde_json::json!({ "error": why }).to_string().as_bytes());
 }
 
-pub fn serve(listener: TcpListener, port: u16, token: String, shared: Shared) {
+/// `remote`: listening for other computers too, so any Host will do.
+pub fn serve(listener: TcpListener, port: u16, remote: bool, token: String, shared: Shared) {
     let busy = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for s in listener.incoming().flatten() {
         use std::sync::atomic::Ordering::SeqCst;
@@ -102,7 +112,7 @@ pub fn serve(listener: TcpListener, port: u16, token: String, shared: Shared) {
         }
         let (token, shared, busy) = (token.clone(), shared.clone(), busy.clone());
         std::thread::spawn(move || {
-            handle(s, port, &token, &shared);
+            handle(s, port, remote, &token, &shared);
             busy.fetch_sub(1, SeqCst);
         });
     }
@@ -180,12 +190,14 @@ fn load_profile(st: &mut state::State, body: &[u8]) -> Result<bool, String> {
     Ok(ready)
 }
 
-fn handle(mut s: TcpStream, port: u16, token: &str, shared: &Shared) {
+fn handle(mut s: TcpStream, port: u16, remote: bool, token: &str, shared: &Shared) {
     let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
     let Some(req) = read_request(&mut s) else { return };
-    // only this machine, by name too: a page elsewhere can't rebind its name to us
-    let host = req.header("Host").unwrap_or("");
-    if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
+    // only this machine, by name too: a page elsewhere can't rebind its name to us. Listening
+    // for other computers, they reach us by any name; the token keeps the phone ours.
+    let host = req.header("Host").unwrap_or("").to_string();
+    HOST.with(|h| *h.borrow_mut() = host.clone());
+    if !remote && host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
         return error(&mut s, 403, "wrong host");
     }
     match (req.method.as_str(), req.path.as_str()) {
@@ -204,7 +216,8 @@ fn handle(mut s: TcpStream, port: u16, token: &str, shared: &Shared) {
     if req.path == "/api/audio" || req.path == "/api/video" {
         let t = req.query.split('&').find_map(|p| p.strip_prefix("t=")).unwrap_or("");
         let origin = req.header("Origin").unwrap_or("");
-        let ours = origin == format!("http://127.0.0.1:{port}") || origin == format!("http://localhost:{port}");
+        // the page's own origin: the Host it was asked for (checked above, unless remote)
+        let ours = !host.is_empty() && origin == format!("http://{host}");
         let upgrade = req.header("Upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
         let Some(key) = req.header("Sec-WebSocket-Key").filter(|_| upgrade && ours) else {
             return error(&mut s, 400, "a WebSocket from this phone's page only");

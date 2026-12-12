@@ -25,6 +25,11 @@ const HELP: &str = "easyims-phone - a Wi-Fi Calling phone with a virtual SIM
       --ike-port N --natt-port N        if not 500 and 4500
       --mnc-len 2|3 --smsc NUMBER
       --port N                          the page's port on 127.0.0.1
+      --listen ADDR                     the page's address instead: :: or 0.0.0.0 for
+                                        other computers too (anyone with the link can
+                                        use the phone; plain HTTP, so their browser
+                                        needs this address marked secure for sound
+                                        and video)
       --no-browser                      don't open the page
     The SIM and network options are saved, as in the page's settings.
     Careful: other users of this computer can see a command line while it
@@ -54,6 +59,16 @@ Not for emergency calls.";
 struct Running {
     port: u16,
     token: String,
+    /// Where the command line finds it, when that isn't 127.0.0.1 (--listen).
+    #[serde(default)]
+    host: Option<std::net::IpAddr>,
+}
+
+impl Running {
+    /// The address the command line connects to.
+    fn addr(&self) -> std::net::SocketAddr {
+        (self.host.unwrap_or([127, 0, 0, 1].into()), self.port).into()
+    }
 }
 
 fn base() -> Result<PathBuf, String> {
@@ -87,12 +102,12 @@ fn running(dir: &Path) -> Option<Running> {
 
 /// One API call to the running phone.
 fn call_api(r: &Running, method: &str, path: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
-    let mut s = TcpStream::connect_timeout(&([127, 0, 0, 1], r.port).into(), Duration::from_secs(2)).map_err(|_| "easyims-phone isn't running".to_string())?;
+    let mut s = TcpStream::connect_timeout(&r.addr(), Duration::from_secs(2)).map_err(|_| "easyims-phone isn't running".to_string())?;
     s.set_read_timeout(Some(Duration::from_secs(30))).ok();
     let b = if method == "POST" { body.to_string() } else { String::new() };
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
-        r.port, r.token, b.len()
+        "{method} {path} HTTP/1.1\r\nHost: {}\r\nX-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+        r.addr(), r.token, b.len()
     );
     s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
     let mut out = String::new();
@@ -119,7 +134,16 @@ fn open_browser(url: &str) {
 }
 
 fn url(r: &Running) -> String {
-    format!("http://127.0.0.1:{}/#{}", r.port, r.token)
+    format!("http://{}/#{}", r.addr(), r.token)
+}
+
+/// This computer's address towards others, for the link to give them: the one a socket would
+/// use to reach `towards` (nothing is sent).
+fn lan_address(towards: std::net::IpAddr) -> Option<std::net::IpAddr> {
+    let probe: std::net::SocketAddr = if towards.is_ipv4() { "192.0.2.1:9".parse().unwrap() } else { "[2001:db8::1]:9".parse().unwrap() };
+    let s = std::net::UdpSocket::bind(if towards.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).ok()?;
+    s.connect(probe).ok()?;
+    Some(s.local_addr().ok()?.ip())
 }
 
 /// Applies SIM and network options to the saved settings, checked as the page checks them.
@@ -152,7 +176,7 @@ fn configure(dir: &Path, opts: &[(String, String)]) -> Result<(), String> {
     s.save(&file)
 }
 
-fn start(dir: PathBuf, named: bool, port: Option<u16>, browser: bool, opts: &[(String, String)]) -> Result<(), String> {
+fn start(dir: PathBuf, named: bool, port: Option<u16>, listen: std::net::IpAddr, browser: bool, opts: &[(String, String)]) -> Result<(), String> {
     if let Some(r) = running(&dir).filter(|r| call_api(r, "GET", "/api/state?since=0", &serde_json::json!({})).is_ok()) {
         if !opts.is_empty() {
             return Err("it's already running: stop it with `easyims-phone quit` first, or change its settings in the page".into());
@@ -164,20 +188,45 @@ fn start(dir: PathBuf, named: bool, port: Option<u16>, browser: bool, opts: &[(S
         return Ok(());
     }
     // the first phone tries to keep its page's address; the others take any free port
-    let listener = TcpListener::bind(("127.0.0.1", port.unwrap_or(if named { 0 } else { 7464 })))
-        .or_else(|e| if port.is_some() { Err(e) } else { TcpListener::bind(("127.0.0.1", 0)) })
-        .map_err(|e| format!("can't listen on 127.0.0.1: {e}"))?;
+    let listener = TcpListener::bind((listen, port.unwrap_or(if named { 0 } else { 7464 })))
+        .or_else(|e| if port.is_some() { Err(e) } else { TcpListener::bind((listen, 0)) })
+        .map_err(|e| format!("can't listen on {listen}: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let remote = !listen.is_loopback();
+    // the command line comes in by loopback, of the same kind when listening on all addresses
+    let host = match listen {
+        a if a == std::net::IpAddr::from([127, 0, 0, 1]) => None,
+        std::net::IpAddr::V4(a) if a.is_unspecified() => None,
+        std::net::IpAddr::V6(a) if a.is_unspecified() => Some(std::net::Ipv6Addr::LOCALHOST.into()),
+        a => Some(a),
+    };
     if !opts.is_empty() {
         configure(&dir, opts)?;
     }
-    let r = Running { port, token: easyims::base::util::hex(&easyims::base::crypto::random::<16>()) };
+    let r = Running { port, token: easyims::base::util::hex(&easyims::base::crypto::random::<16>()), host };
     easyims::phone::settings::write_private(&dir.join("running.json"), &serde_json::to_vec(&r).unwrap())?;
     let shared = state::load(dir.clone());
     state::connect(&shared);
     let (token, sh) = (r.token.clone(), shared.clone());
-    std::thread::spawn(move || web::serve(listener, port, token, sh));
+    std::thread::spawn(move || web::serve(listener, port, remote, token, sh));
     println!("easyims-phone is running: {}", url(&r));
+    if remote {
+        // on all addresses: this computer's IPv4 one, and IPv6 too when listening on ::
+        let mine: Vec<std::net::IpAddr> = match listen {
+            std::net::IpAddr::V6(a) if a.is_unspecified() => [lan_address([0, 0, 0, 0].into()), lan_address(listen)].into_iter().flatten().collect(),
+            a if a.is_unspecified() => lan_address(a).into_iter().collect(),
+            a => vec![a],
+        };
+        if mine.is_empty() {
+            println!("From other computers: http://THIS-COMPUTER:{port}/#{}", r.token);
+        }
+        for a in mine {
+            println!("From other computers: http://{}/#{}", std::net::SocketAddr::from((a, port)), r.token);
+        }
+        println!("Anyone with that link can use this phone, and plain HTTP crosses the network unencrypted.");
+        println!("Browsers allow the microphone and camera only on secure pages: for call sound and video from");
+        println!("another computer, mark this address as secure there, or use an SSH tunnel to 127.0.0.1 instead.");
+    }
     println!("Not for emergency calls. Stop it with: easyims-phone quit");
     if browser {
         open_browser(&url(&r));
@@ -197,6 +246,7 @@ fn start(dir: PathBuf, named: bool, port: Option<u16>, browser: bool, opts: &[(S
 fn start_with(dir: PathBuf, named: bool, rest: &[&str]) -> Result<(), String> {
     const SIM: [&str; 8] = ["--imsi", "--ki", "--opc", "--epdg", "--ike-port", "--natt-port", "--mnc-len", "--smsc"];
     let (mut port, mut browser, mut opts) = (None, true, vec![]);
+    let mut listen: std::net::IpAddr = [127, 0, 0, 1].into();
     let mut i = 0;
     while i < rest.len() {
         // --name value, or --name=value
@@ -214,6 +264,7 @@ fn start_with(dir: PathBuf, named: bool, rest: &[&str]) -> Result<(), String> {
         match name {
             "--no-browser" => browser = false,
             "--port" => port = Some(value()?.parse().map_err(|_| "--port needs a number")?),
+            "--listen" => listen = value()?.trim_matches(['[', ']']).parse().map_err(|_| "--listen needs an address, such as :: or 0.0.0.0")?,
             n if SIM.contains(&n) => opts.push((n.to_string(), value()?)),
             "--der" => {
                 let file = value()?;
@@ -228,7 +279,7 @@ fn start_with(dir: PathBuf, named: bool, rest: &[&str]) -> Result<(), String> {
         }
         i += 1;
     }
-    start(dir, named, port, browser, &opts)
+    start(dir, named, port, listen, browser, &opts)
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -248,7 +299,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let need = || running(&dir).ok_or(format!("that phone isn't running: start it with `{again}`"));
     let post = |path: &str, body: serde_json::Value| -> Result<serde_json::Value, String> { call_api(&need()?, "POST", path, &body) };
     match a[..] {
-        [] => start(dir, named, None, true, &[]),
+        [] => start(dir, named, None, [127, 0, 0, 1].into(), true, &[]),
         ["start", ref rest @ ..] => start_with(dir, named, rest),
         // options alone mean start
         [first, ..] if first.starts_with("--") && first != "--help" => start_with(dir, named, &a),
