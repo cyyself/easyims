@@ -132,6 +132,14 @@ struct Answer {
     video: bool,
 }
 
+/// One call of several.
+#[derive(Deserialize)]
+struct Id {
+    #[serde(default)]
+    id: Option<u32>,
+}
+
+/// On or off: the camera, or hold.
 #[derive(Deserialize)]
 struct Camera {
     on: bool,
@@ -273,11 +281,22 @@ fn handle(mut s: TcpStream, port: u16, remote: bool, token: &str, shared: &Share
                 "/api/camera" => serde_json::from_slice::<Camera>(&req.body).map_err(|e| e.to_string()).and_then(|c| {
                     if st.send(Command::Camera(c.on)) { Ok(()) } else { Err("not connected".into()) }
                 }),
+                "/api/hold" => serde_json::from_slice::<Camera>(&req.body).map_err(|e| e.to_string()).and_then(|c| {
+                    if st.send(Command::Hold(c.on)) { Ok(()) } else { Err("not connected".into()) }
+                }),
                 "/api/key" => serde_json::from_slice::<Key>(&req.body).map_err(|e| e.to_string()).and_then(|k| {
                     let key = k.key.chars().next().filter(|c| k.key.len() == 1 && easyims::phone::rtp::event(*c).is_some()).ok_or("only 0-9, * and #")?;
                     if st.send(Command::Press(key)) { Ok(()) } else { Err("not connected".into()) }
                 }),
-                "/api/hangup" => if st.send(Command::HangUp) { Ok(()) } else { Err("not connected".into()) },
+                "/api/hangup" => {
+                    // one call of several, or the one in front
+                    let id = serde_json::from_slice::<Id>(&req.body).ok().and_then(|i| i.id);
+                    if st.send(id.map_or(Command::HangUp, Command::HangUpCall)) { Ok(()) } else { Err("not connected".into()) }
+                }
+                "/api/swap" => serde_json::from_slice::<Id>(&req.body).map_err(|e| e.to_string()).and_then(|i| {
+                    let id = i.id.ok_or("which call?")?;
+                    if st.send(Command::Swap(id)) { Ok(()) } else { Err("not connected".into()) }
+                }),
                 "/api/text" => serde_json::from_slice::<Send>(&req.body).map_err(|e| e.to_string()).and_then(|t| {
                     let to = t.to.trim();
                     if to.is_empty() || t.text.trim().is_empty() {

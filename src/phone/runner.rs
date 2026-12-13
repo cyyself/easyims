@@ -16,9 +16,15 @@ pub enum Command {
     AnswerVideo,
     /// Our camera on or off in a call.
     Camera(bool),
+    /// The call on hold, or off it.
+    Hold(bool),
     /// The page couldn't decode their pictures: ask for a keyframe.
     KeyFrame,
     HangUp,
+    /// Ends one call of several.
+    HangUpCall(super::engine::CallId),
+    /// Brings a call on hold to the front, off hold; the one there goes on hold.
+    Swap(super::engine::CallId),
     /// A key pressed during a call: 0-9, * or #.
     Press(char),
     Text { to: String, text: String },
@@ -121,8 +127,19 @@ fn run(
                         report(Report::Refused(e));
                     }
                 }
+                Ok(Command::Hold(on)) => {
+                    if let Err(e) = p.set_hold(on) {
+                        report(Report::Refused(e));
+                    }
+                }
                 Ok(Command::KeyFrame) => p.request_keyframe(),
                 Ok(Command::HangUp) => p.hang_up(),
+                Ok(Command::HangUpCall(id)) => p.hang_up_call(id),
+                Ok(Command::Swap(id)) => {
+                    if let Err(e) = p.swap_to(id) {
+                        report(Report::Refused(e));
+                    }
+                }
                 Ok(Command::Press(k)) => {
                     if let Err(e) = p.press(k) {
                         report(Report::Refused(e));

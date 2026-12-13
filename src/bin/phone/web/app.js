@@ -44,6 +44,32 @@ async function act(path, body) {
   }
 }
 
+// the other calls, beside the one in front: on hold (swap to it, or end it), or ringing
+// (answering puts the one in front on hold)
+function renderOthers() {
+  const box = $("call-others");
+  const others = state.others || [];
+  box.hidden = others.length === 0;
+  box.replaceChildren(...others.map((o) => {
+    const row = el("div", "other");
+    const what = o.incoming && o.state === "ringing" ? "is calling you" : o.state !== "talking" ? "calling…" : o.held_by_them && !o.held ? "holds the call" : "on hold";
+    row.append(el("span", "who", o.number), el("span", "what", what));
+    const button = (label, cls, f) => {
+      const b = el("button", "small " + cls, label);
+      b.addEventListener("click", f);
+      row.append(b);
+    };
+    if (o.incoming && o.state === "ringing") {
+      button("Answer", "go", () => { audioContext(); act("answer", { video: false }); });
+      button("Decline", "stop", () => act("hangup", { id: o.id }));
+    } else {
+      if (o.state === "talking" && o.id != null) button("Swap", "go", () => act("swap", { id: o.id }));
+      if (o.id != null) button("End", "stop", () => act("hangup", { id: o.id }));
+    }
+    return row;
+  }));
+}
+
 // ---- small helpers
 
 const palette = ["#1f7aff", "#22b363", "#f59e0b", "#ef4444", "#8b5cf6", "#06b6d4", "#ec4899", "#14b8a6"];
@@ -588,6 +614,7 @@ for (const e of ["pointermove", "pointerdown", "touchstart"]) $("call-screen").a
 document.addEventListener("keydown", wake);
 
 $("camera").addEventListener("click", () => act("camera", { on: !state.call.video.camera }));
+$("hold").addEventListener("click", () => act("hold", { on: !state.call.held }));
 $("stage-note").addEventListener("click", () => {
   vidError = "";
   if (vid) vid.camError = "";
@@ -612,6 +639,7 @@ function renderCall() {
   syncVideo();
   s.hidden = !c;
   if (!c) return;
+  renderOthers();
   avatar($("call-avatar"), c.number);
   $("call-number").textContent = c.number;
   const ringing = c.incoming && c.state === "ringing";
@@ -652,6 +680,9 @@ function renderVideo(c, talking) {
   $("stage-note").textContent = problem ? "Video: " + problem + ". Tap to try again."
     : v.receive ? (vid && vid.seen ? "" : "Waiting for their picture…") : "Their camera is off";
   $("camera").hidden = !talking;
+  $("hold").hidden = !talking;
+  $("hold").classList.toggle("on", !!c.held);
+  $("hold-label").textContent = c.held ? "Resume" : "Hold";
   $("camera").classList.toggle("on", !v.camera);
   $("camera-label").textContent = v.camera ? "Stop video" : "Video";
 }
@@ -660,7 +691,9 @@ function tickCall() {
   const c = state && state.call;
   if (!c) return;
   let t;
-  if (c.state === "talking" && c.answered) t = clock((Date.now() - c.answered) / 1000);
+  if (c.state === "talking" && c.held) t = "On hold";
+  else if (c.state === "talking" && c.held_by_them) t = "They put you on hold";
+  else if (c.state === "talking" && c.answered) t = clock((Date.now() - c.answered) / 1000);
   else if (c.incoming) t = "is calling you…";
   else t = c.state === "ringing" ? "Ringing…" : "Calling…";
   $("call-state").textContent = t;

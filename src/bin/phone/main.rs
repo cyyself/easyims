@@ -39,6 +39,8 @@ const HELP: &str = "easyims-phone - a Wi-Fi Calling phone with a virtual SIM
   easyims-phone call NUMBER [--video]
   easyims-phone answer [--video]
   easyims-phone camera on|off   in a video call (on adds video to a call)
+  easyims-phone hold on|off     puts the call on hold, or takes it off
+  easyims-phone swap            to the call on hold; the one in front goes on hold
   easyims-phone hangup
   easyims-phone text NUMBER MESSAGE
   easyims-phone quit
@@ -337,7 +339,14 @@ fn run(args: &[String]) -> Result<(), String> {
         ["answer"] => post("/api/answer", serde_json::json!({})).map(|_| ()),
         ["answer", "--video"] => post("/api/answer", serde_json::json!({ "video": true })).map(|_| ()),
         ["camera", on @ ("on" | "off")] => post("/api/camera", serde_json::json!({ "on": on == "on" })).map(|_| ()),
+        ["hold", on @ ("on" | "off")] => post("/api/hold", serde_json::json!({ "on": on == "on" })).map(|_| ()),
         ["hangup"] => post("/api/hangup", serde_json::json!({})).map(|_| ()),
+        ["swap"] => {
+            // to the first call waiting on hold
+            let view = call_api(&need()?, "GET", "/api/state?since=0", &serde_json::json!({}))?;
+            let id = view["others"].as_array().into_iter().flatten().find(|c| c["state"] == "talking").and_then(|c| c["id"].as_u64()).ok_or("no call on hold")?;
+            post("/api/swap", serde_json::json!({ "id": id })).map(|_| ())
+        }
         ["text", n, ref words @ ..] if !words.is_empty() => {
             post("/api/text", serde_json::json!({ "to": n, "text": words.join(" ") })).map(|_| println!("sending"))
         }

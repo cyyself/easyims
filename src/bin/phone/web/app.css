@@ -199,6 +199,13 @@ label.check input { width: auto; margin: 0; }
 .call-top { display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center; }
 .call-number { font-size: 34px; font-weight: 600; margin-top: 14px; font-variant-numeric: tabular-nums; }
 .call-state { font-size: 17px; opacity: .75; font-variant-numeric: tabular-nums; }
+.others { display: grid; gap: 8px; margin-top: 18px; width: min(360px, 90vw); }
+.other { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 12px; background: rgba(255, 255, 255, .12); color: #fff; font-size: 15px; }
+.other .who { font-weight: 600; }
+.other .what { opacity: .75; flex: 1; }
+.other button.small { padding: 6px 12px; border-radius: 999px; font-size: 13px; color: #fff; border: 0; cursor: pointer; }
+.other button.go { background: #2eaf5d; }
+.other button.stop { background: #d9453b; }
 .chip { font-size: 12px; padding: 3px 10px; border-radius: 999px; background: rgba(255, 255, 255, .12); }
 /* with video, two more lines: each side's size, frames and bit rate */
 .chip:has(.stats:not(:empty)) { border-radius: 12px; padding: 5px 12px; line-height: 1.6; }

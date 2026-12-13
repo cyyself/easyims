@@ -1,7 +1,7 @@
 //! What the page shows, kept up to date from the phone's reports by one thread. The web server
 //! reads it and sends commands; sound runs in the same thread as the reports.
 
-use easyims::phone::engine::Event;
+use easyims::phone::engine::{CallId, Event};
 use easyims::phone::sdp::Audio;
 use easyims::phone::runner::{self, Command, Handle, Report};
 use easyims::phone::settings::{write_private, Settings};
@@ -55,6 +55,8 @@ pub struct History {
 
 #[derive(Serialize, Clone)]
 pub struct Call {
+    /// The phone's ID for it; none for one we've just dialled, until the phone says.
+    pub id: Option<CallId>,
     pub state: &'static str,
     pub number: String,
     pub incoming: bool,
@@ -64,6 +66,9 @@ pub struct Call {
     /// They called with video.
     pub offered_video: bool,
     pub video: VideoView,
+    /// We hold the call; they hold it.
+    pub held: bool,
+    pub held_by_them: bool,
 }
 
 /// What the call's video does, for the page.
@@ -103,7 +108,9 @@ pub struct State {
     pub status: String,
     pub registered: bool,
     pub number: String,
+    /// The call in front, and the others (on hold, or ringing).
     pub call: Option<Call>,
+    pub others: Vec<Call>,
     pub history: History,
     /// The call's sound: microphone frames in, speaker frames out, for the page's audio.
     pub media: Option<Media>,
@@ -136,6 +143,7 @@ impl State {
             "configured": s.problem().is_none(),
             "settings": Visible { imsi: s.imsi.clone(), epdg: s.epdg.clone(), ike_port: s.ike_port, natt_port: s.natt_port, mnc_len: s.mnc_len, smsc: s.smsc.clone(), has_keys: !s.ki.is_empty(), video_size: s.video_size.clone(), codecs: Audio::NAMES.iter().map(|k| (*k, !s.codecs_off.iter().any(|c| c.eq_ignore_ascii_case(k)))).collect(), epdg_home: Settings { epdg: String::new(), ..s.clone() }.epdg_host() },
             "call": self.call,
+            "others": self.others,
             "texts": self.history.texts,
             "unread": unread,
             "calls": self.history.calls.iter().rev().take(100).collect::<Vec<_>>(),
@@ -189,15 +197,67 @@ impl State {
     }
 
     pub fn dial(&mut self, number: &str, video: bool) {
-        self.call = Some(Call {
-            state: "calling", number: number.into(), incoming: false, answered: None, codec: String::new(), offered_video: false,
-            video: VideoView { camera: video, ..Default::default() },
-        });
+        let c = Call {
+            id: None, state: "calling", number: number.into(), incoming: false, answered: None, codec: String::new(), offered_video: false,
+            video: VideoView { camera: video, ..Default::default() }, held: false, held_by_them: false,
+        };
+        // in a call, the new one comes to the front when the phone says so (Focus)
+        let front = self.call.is_none();
+        if front {
+            self.call = Some(c);
+        } else {
+            self.others.push(c);
+        }
         if !self.send(if video { Command::DialVideo(number.into()) } else { Command::Dial(number.into()) }) {
-            self.call = None;
+            self.drop_dialled();
             self.status = "not connected".into();
         }
         self.changed();
+    }
+
+    /// Forgets a call we dialled that the phone never took.
+    fn drop_dialled(&mut self) {
+        if self.call.as_ref().is_some_and(|c| c.id.is_none()) {
+            self.call = None;
+        }
+        self.others.retain(|c| c.id.is_some());
+    }
+
+    /// A call by the phone's ID: one we know, else the one we've just dialled, which gets it.
+    fn call_mut(&mut self, id: CallId) -> Option<&mut Call> {
+        if !self.call.iter().chain(&self.others).any(|c| c.id == Some(id)) {
+            let c = self.call.iter_mut().chain(self.others.iter_mut()).find(|c| c.id.is_none())?;
+            c.id = Some(id);
+            return Some(c);
+        }
+        self.call.iter_mut().chain(self.others.iter_mut()).find(|c| c.id == Some(id))
+    }
+
+    /// Brings a call to the front; the one there joins the others.
+    fn bring(&mut self, id: CallId) {
+        if self.call_mut(id).is_none() || self.call.as_ref().is_some_and(|c| c.id == Some(id)) {
+            return;
+        }
+        let i = self.others.iter().position(|c| c.id == Some(id)).unwrap();
+        let c = self.others.remove(i);
+        if let Some(old) = self.call.replace(c) {
+            self.others.insert(0, old);
+        }
+    }
+
+    /// Takes a call that's over out, for the call log.
+    fn take_call(&mut self, id: CallId) -> Option<Call> {
+        self.call_mut(id)?;
+        if self.call.as_ref().is_some_and(|c| c.id == Some(id)) {
+            let c = self.call.take();
+            // the next comes forward until the phone says which (Focus)
+            if !self.others.is_empty() {
+                self.call = Some(self.others.remove(0));
+            }
+            return c;
+        }
+        let i = self.others.iter().position(|c| c.id == Some(id))?;
+        Some(self.others.remove(i))
     }
 
     pub fn read(&mut self, number: &str) {
@@ -207,8 +267,8 @@ impl State {
         self.changed();
     }
 
-    fn log_call(&mut self, result: &str) {
-        if let Some(c) = self.call.take() {
+    fn log_call(&mut self, id: CallId, result: &str) {
+        if let Some(c) = self.take_call(id) {
             let seconds = c.answered.map_or(0, |a| unix_ms().saturating_sub(a) / 1000);
             self.history.calls.push(CallLog { time: unix_ms(), number: c.number, incoming: c.incoming, result: result.into(), seconds });
             if self.history.calls.len() > 500 {
@@ -222,8 +282,8 @@ impl State {
         match r {
             Report::Event(e) => self.event(e),
             Report::Refused(why) => {
-                if self.call.as_ref().is_some_and(|c| c.state == "calling") {
-                    self.call = None;
+                if self.call.iter().chain(&self.others).any(|c| c.id.is_none()) {
+                    self.drop_dialled();
                 } else if !self.handed.is_empty() {
                     self.mark_last(&why);
                 }
@@ -270,28 +330,43 @@ impl State {
                 self.status = why;
             }
             Event::Sqn(_) => {}
-            Event::Incoming { from, video, .. } => {
-                self.call = Some(Call {
-                    state: "ringing", number: from, incoming: true, answered: None, codec: String::new(), offered_video: video,
-                    video: VideoView::default(),
-                });
+            Event::Focus { call } => {
+                if let Some(id) = call {
+                    self.bring(id);
+                }
             }
-            Event::Video { send, receive, camera, width, height, bitrate, level, .. } => {
-                if let Some(c) = &mut self.call {
+            Event::Incoming { call, from, video } => {
+                let c = Call {
+                    id: Some(call), state: "ringing", number: from, incoming: true, answered: None, codec: String::new(), offered_video: video,
+                    video: VideoView::default(), held: false, held_by_them: false,
+                };
+                if self.call.is_none() {
+                    self.call = Some(c);
+                } else {
+                    self.others.push(c);
+                }
+            }
+            Event::Hold { call, ours, theirs } => {
+                if let Some(c) = self.call_mut(call) {
+                    (c.held, c.held_by_them) = (ours, theirs);
+                }
+            }
+            Event::Video { call, send, receive, camera, width, height, bitrate, level } => {
+                if let Some(c) = self.call_mut(call) {
                     c.video = VideoView { send, receive, camera, width, height, bitrate, level };
                 }
             }
-            Event::Ringing { .. } => {
-                if let Some(c) = &mut self.call {
+            Event::Ringing { call } => {
+                if let Some(c) = self.call_mut(call) {
                     c.state = "ringing";
                 }
             }
-            Event::Answered { codec, .. } => {
-                if let Some(c) = &mut self.call {
+            Event::Answered { call, codec } => {
+                if let Some(c) = self.call_mut(call) {
                     (c.state, c.answered, c.codec) = ("talking", Some(unix_ms()), codec);
                 }
             }
-            Event::Ended { why, .. } => self.log_call(&why),
+            Event::Ended { call, why } => self.log_call(call, &why),
             Event::Text { from, text, time } => {
                 let t = Text { time: time.map_or_else(unix_ms, |t| t * 1000), incoming: true, text, state: String::new() };
                 self.history.texts.entry(from).or_default().push(t);
@@ -310,7 +385,7 @@ pub fn load(dir: PathBuf) -> Shared {
     let settings = Settings::load(&dir.join("settings.toml")).ok().flatten().unwrap_or_else(Settings::new);
     let history = std::fs::read(dir.join("history.json")).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
     let s = State {
-        dir, settings, version: 1, status: "not set up yet".into(), registered: false, number: String::new(), call: None, history,
+        dir, settings, version: 1, status: "not set up yet".into(), registered: false, number: String::new(), call: None, others: vec![], history,
         media: None, listener: 0, video: None, viewer: 0, handed: vec![], sending: BTreeMap::new(), commands: None, runner: 0, quit: false,
     };
     Arc::new((Mutex::new(s), Condvar::new()))
@@ -324,6 +399,7 @@ pub fn connect(shared: &Shared) {
         let _ = c.send(Command::Quit);
     }
     (s.registered, s.call) = (false, None);
+    s.others.clear();
     s.runner += 1;
     // the old phone's texts get no result now
     let lost: Vec<_> = std::mem::take(&mut s.handed).into_iter().chain(std::mem::take(&mut s.sending).into_values()).collect();

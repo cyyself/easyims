@@ -296,6 +296,130 @@ fn sound_both_ways() {
     assert_eq!(strongest(&heard_a), 1000.0);
 }
 
+/// Hold and resume (TS 24.610): on hold no sound goes either way, both phones know who holds
+/// it, and resuming brings the sound back.
+#[test]
+fn hold_and_resume() {
+    let (mut lab, mut a, mut b) = pair();
+    a.p.dial("1002").unwrap();
+    run(&mut lab, &mut [&mut a, &mut b], 1_000);
+    b.p.answer().unwrap();
+    run(&mut lab, &mut [&mut a, &mut b], 500);
+    let tone = |f: f32, i: usize| -> [i16; 640] { std::array::from_fn(|k| ((((i * 640 + k) as f32) * f * std::f32::consts::TAU / 32000.0).sin() * 8000.0) as i16) };
+    let loud = |s: &[i16]| s.iter().map(|x| (*x as i64).abs()).sum::<i64>() / s.len().max(1) as i64;
+    // a second of talking both ways; what each heard in its last half
+    let talk = |lab: &mut Lab, a: &mut Dev, b: &mut Dev| {
+        let (mut heard_a, mut heard_b) = (vec![], vec![]);
+        for i in 0..50 {
+            a.p.send_audio(&tone(440.0, i));
+            b.p.send_audio(&tone(1000.0, i));
+            run(lab, &mut [a, b], 20);
+            heard_b.extend(b.p.take_audio());
+            heard_a.extend(a.p.take_audio());
+        }
+        (loud(&heard_a[heard_a.len() / 2..]), loud(&heard_b[heard_b.len() / 2..]))
+    };
+    let hold = |d: &Dev| d.seen.iter().rev().find_map(|e| match e {
+        Ev::Hold { ours, theirs, .. } => Some((*ours, *theirs)),
+        _ => None,
+    });
+    let (ha, hb) = talk(&mut lab, &mut a, &mut b);
+    assert!(ha > 1000 && hb > 1000, "talking: {ha} {hb}");
+    assert_eq!((hold(&a), hold(&b)), (Some((false, false)), Some((false, false))));
+    a.p.set_hold(true).unwrap();
+    run(&mut lab, &mut [&mut a, &mut b], 500);
+    assert_eq!((hold(&a), hold(&b)), (Some((true, false)), Some((false, true))), "a holds");
+    let (ha, hb) = talk(&mut lab, &mut a, &mut b);
+    assert!(ha < 50 && hb < 50, "on hold, silence both ways: {ha} {hb}");
+    // both hold it, then a lets go: still held by b
+    b.p.set_hold(true).unwrap();
+    run(&mut lab, &mut [&mut a, &mut b], 500);
+    assert_eq!((hold(&a), hold(&b)), (Some((true, true)), Some((true, true))), "both hold");
+    a.p.set_hold(false).unwrap();
+    run(&mut lab, &mut [&mut a, &mut b], 500);
+    assert_eq!((hold(&a), hold(&b)), (Some((false, true)), Some((true, false))), "b holds");
+    let (ha, hb) = talk(&mut lab, &mut a, &mut b);
+    assert!(ha < 50 && hb < 50, "still on hold: {ha} {hb}");
+    b.p.set_hold(false).unwrap();
+    run(&mut lab, &mut [&mut a, &mut b], 500);
+    assert_eq!((hold(&a), hold(&b)), (Some((false, false)), Some((false, false))), "resumed");
+    let (ha, hb) = talk(&mut lab, &mut a, &mut b);
+    assert!(ha > 1000 && hb > 1000, "resumed: {ha} {hb}");
+    assert_eq!(a.p.call_state().map(|c| c.1), Some(CallState::Talking));
+}
+
+/// A second of each phone sending a tone; how loud each heard what came in its last half.
+fn talk(lab: &mut Lab, devs: &mut [&mut Dev]) -> Vec<i64> {
+    let tone = |n: usize, i: usize| -> [i16; 640] {
+        let f = 300.0 + 350.0 * n as f32;
+        std::array::from_fn(|k| ((((i * 640 + k) as f32) * f * std::f32::consts::TAU / 32000.0).sin() * 8000.0) as i16)
+    };
+    let mut heard = vec![vec![]; devs.len()];
+    for i in 0..50 {
+        for (n, d) in devs.iter_mut().enumerate() {
+            d.p.send_audio(&tone(n, i));
+        }
+        run(lab, devs, 20);
+        for (n, d) in devs.iter_mut().enumerate() {
+            heard[n].extend(d.p.take_audio());
+        }
+    }
+    heard.iter().map(|h| h[h.len() / 2..].iter().map(|x| (*x as i64).abs()).sum::<i64>() / (h.len() / 2) as i64).collect()
+}
+
+/// A call while in a call: it rings beside the first, answering it holds the first, and swapping
+/// goes between them; hanging up one leaves the other.
+#[test]
+fn call_waiting_and_swap() {
+    let (mut lab, sims) = Lab::new(&["1001", "1002", "1003"]);
+    let (mut a, mut b, mut c) = (dev(&lab, &sims[0], 1), dev(&lab, &sims[1], 2), dev(&lab, &sims[2], 3));
+    run(&mut lab, &mut [&mut a, &mut b, &mut c], 2_000);
+    let ab = a.p.dial("1002").unwrap();
+    run(&mut lab, &mut [&mut a, &mut b, &mut c], 1_000);
+    b.p.answer().unwrap();
+    run(&mut lab, &mut [&mut a, &mut b, &mut c], 500);
+    let l = talk(&mut lab, &mut [&mut a, &mut b, &mut c]);
+    assert!(l[0] > 1000 && l[1] > 1000 && l[2] < 50, "a and b: {l:?}");
+    // c calls a: it rings at a beside the call with b
+    c.p.dial("1001").unwrap();
+    run(&mut lab, &mut [&mut a, &mut b, &mut c], 1_000);
+    let Some(Ev::Incoming { call: ac, from, .. }) = a.seen.iter().rev().find(|e| matches!(e, Ev::Incoming { .. })).cloned() else { panic!("{:?}", a.seen) };
+    assert_eq!(from, "1003");
+    assert!(c.seen.iter().any(|e| matches!(e, Ev::Ringing { .. })), "{:?}", c.seen);
+    assert_eq!(a.p.call_state(), Some((ab, CallState::Talking)), "b's call stays in front while c's rings");
+    // answering puts b on hold
+    a.p.answer().unwrap();
+    run(&mut lab, &mut [&mut a, &mut b, &mut c], 1_000);
+    assert_eq!(a.p.call_state(), Some((ac, CallState::Talking)));
+    assert!(b.seen.iter().rev().find_map(|e| match e { Ev::Hold { theirs, .. } => Some(*theirs), _ => None }) == Some(true), "b is held");
+    let l = talk(&mut lab, &mut [&mut a, &mut b, &mut c]);
+    assert!(l[0] > 1000 && l[2] > 1000 && l[1] < 50, "a and c, b on hold: {l:?}");
+    // back to b: c on hold
+    a.p.swap_to(ab).unwrap();
+    run(&mut lab, &mut [&mut a, &mut b, &mut c], 1_000);
+    assert_eq!(a.p.call_state(), Some((ab, CallState::Talking)));
+    let l = talk(&mut lab, &mut [&mut a, &mut b, &mut c]);
+    assert!(l[0] > 1000 && l[1] > 1000 && l[2] < 50, "a and b again: {l:?}");
+    // a hangs up on b: c's call comes to the front, still on hold until resumed
+    a.p.hang_up_call(ab);
+    run(&mut lab, &mut [&mut a, &mut b, &mut c], 1_000);
+    assert!(b.seen.iter().any(|e| matches!(e, Ev::Ended { .. })), "{:?}", b.seen);
+    assert_eq!(a.p.calls(), vec![(ac, CallState::Talking)]);
+    assert!(a.seen.contains(&Ev::Focus { call: Some(ac) }));
+    a.p.set_hold(false).unwrap();
+    run(&mut lab, &mut [&mut a, &mut b, &mut c], 1_000);
+    let l = talk(&mut lab, &mut [&mut a, &mut b, &mut c]);
+    assert!(l[0] > 1000 && l[2] > 1000, "a and c again: {l:?}");
+    // dialling in a call holds it; the new call rings
+    let ab2 = a.p.dial("1002").unwrap();
+    run(&mut lab, &mut [&mut a, &mut b, &mut c], 1_000);
+    assert!(c.seen.iter().rev().find_map(|e| match e { Ev::Hold { theirs, .. } => Some(*theirs), _ => None }) == Some(true), "c is held");
+    b.p.answer().unwrap();
+    run(&mut lab, &mut [&mut a, &mut b, &mut c], 1_000);
+    assert_eq!(a.p.call_state(), Some((ab2, CallState::Talking)));
+    assert_eq!(a.p.calls().len(), 2);
+}
+
 /// AMR (narrowband) when the other phone has nothing else: a tone survives 32 -> 8 -> 32 kHz.
 #[test]
 fn sound_over_amr_narrowband() {
