@@ -42,12 +42,25 @@ pub fn supports(rate: u32, bw: Bandwidth) -> bool {
         }
 }
 
+/// 3GPP's fixed-point code keeps two flags of its basic arithmetic, Overflow and Carry, in
+/// globals that every encoder and decoder writes and some of their decisions read. So calls into
+/// it, from any instance on any thread, take turns: one at a time in the whole process.
+static C_CODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Runs a call into the C code alone. A panic elsewhere while holding the lock leaves nothing
+/// half-done in the C state that matters, so a poisoned lock is taken anyway.
+fn alone<R>(f: impl FnOnce() -> R) -> R {
+    let _turn = C_CODE.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
 pub struct Encoder {
     h: *mut c_void,
     frame: usize,
 }
 
-// the C state is only ever used through &mut self
+// SAFETY: the C state behind `h` belongs to this instance alone and is only used through
+// &mut self; the globals it shares with other instances are behind C_CODE.
 unsafe impl Send for Encoder {}
 
 impl Encoder {
@@ -58,14 +71,14 @@ impl Encoder {
             return None; // 5.9 is source-controlled VBR, which we don't run
         }
         // SAFETY: plain values in; a null pointer out is a failed allocation
-        let h = unsafe { easyims_evs_enc_new(fs as c_int, rate as c_int, bw as c_int, dtx as c_int) };
+        let h = alone(|| unsafe { easyims_evs_enc_new(fs as c_int, rate as c_int, bw as c_int, dtx as c_int) });
         (!h.is_null()).then_some(Encoder { h, frame: fs as usize / 50 })
     }
 
     pub fn set_rate(&mut self, rate: u32) {
         if RATES.contains(&rate) && rate != 5900 {
             // SAFETY: h is ours and alive
-            unsafe { easyims_evs_enc_set_rate(self.h, rate as c_int) }
+            alone(|| unsafe { easyims_evs_enc_set_rate(self.h, rate as c_int) })
         }
     }
 
@@ -75,7 +88,7 @@ impl Encoder {
         assert_eq!(pcm.len(), self.frame, "a 20 ms frame");
         let mut out = [0u8; MAX_FRAME];
         // SAFETY: pcm has frame samples, out has room for the largest frame
-        let bits = unsafe { easyims_evs_enc_frame(self.h, pcm.as_ptr(), out.as_mut_ptr()) }.max(0) as usize;
+        let bits = alone(|| unsafe { easyims_evs_enc_frame(self.h, pcm.as_ptr(), out.as_mut_ptr()) }).max(0) as usize;
         (out[..bits.div_ceil(8)].to_vec(), bits)
     }
 }
@@ -83,7 +96,7 @@ impl Encoder {
 impl Drop for Encoder {
     fn drop(&mut self) {
         // SAFETY: h is ours, and freed once
-        unsafe { easyims_evs_enc_free(self.h) }
+        alone(|| unsafe { easyims_evs_enc_free(self.h) })
     }
 }
 
@@ -101,7 +114,7 @@ impl Decoder {
             return None;
         }
         // SAFETY: a plain value in
-        let h = unsafe { easyims_evs_dec_new(fs as c_int) };
+        let h = alone(|| unsafe { easyims_evs_dec_new(fs as c_int) });
         (!h.is_null()).then_some(Decoder { h, frame: fs as usize / 50 })
     }
 
@@ -115,14 +128,14 @@ impl Decoder {
             None => (std::ptr::null(), 0),
         };
         // SAFETY: p has bits bits or is null, out has frame samples
-        unsafe { easyims_evs_dec_frame(self.h, p, bits, out.as_mut_ptr()) == 0 }
+        alone(|| unsafe { easyims_evs_dec_frame(self.h, p, bits, out.as_mut_ptr()) }) == 0
     }
 }
 
 impl Drop for Decoder {
     fn drop(&mut self) {
         // SAFETY: h is ours, and freed once
-        unsafe { easyims_evs_dec_free(self.h) }
+        alone(|| unsafe { easyims_evs_dec_free(self.h) })
     }
 }
 
@@ -158,5 +171,28 @@ mod tests {
             d.decode(None, &mut o);
             assert!(power(&o) > 0.0);
         }
+    }
+
+    /// Coders on several threads at once give the same bits as one alone: the arithmetic flags
+    /// the C code keeps in globals aren't shared mid-frame.
+    #[test]
+    fn threads_dont_disturb_each_other() {
+        let run = || {
+            let mut e = Encoder::new(32000, 24400, Bandwidth::Swb, false).unwrap();
+            let mut d = Decoder::new(32000).unwrap();
+            let mut out = vec![];
+            for f in 0..100 {
+                let pcm: Vec<i16> = (0..640).map(|k| (((f * 640 + k) as f32 * 0.07).sin() * 12000.0 + ((f * 640 + k) as f32 * 0.31).sin() * 6000.0) as i16).collect();
+                let (bytes, bits) = e.encode(&pcm);
+                let mut o = [0i16; 640];
+                d.decode(Some((&bytes, bits)), &mut o);
+                out.extend(bytes);
+                out.extend(o.iter().flat_map(|x| x.to_le_bytes()));
+            }
+            out
+        };
+        let alone = run();
+        let together: Vec<Vec<u8>> = (0..6).map(|_| std::thread::spawn(run)).collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(together.iter().all(|t| *t == alone));
     }
 }
