@@ -57,6 +57,9 @@ pub struct History {
 pub struct Call {
     /// The phone's ID for it; none for one we've just dialled, until the phone says.
     pub id: Option<CallId>,
+    /// For those without an ID yet: the order they were asked for in.
+    #[serde(skip)]
+    pub asked: u64,
     pub state: &'static str,
     pub number: String,
     pub incoming: bool,
@@ -111,6 +114,8 @@ pub struct State {
     /// The call in front, and the others (on hold, or ringing).
     pub call: Option<Call>,
     pub others: Vec<Call>,
+    /// Dials and merges asked for, numbered.
+    pub asked: u64,
     pub history: History,
     /// The call's sound: microphone frames in, speaker frames out, for the page's audio.
     pub media: Option<Media>,
@@ -198,7 +203,7 @@ impl State {
 
     pub fn dial(&mut self, number: &str, video: bool) {
         let c = Call {
-            id: None, state: "calling", number: number.into(), incoming: false, answered: None, codec: String::new(), offered_video: false,
+            id: None, asked: { self.asked += 1; self.asked }, state: "calling", number: number.into(), incoming: false, answered: None, codec: String::new(), offered_video: false,
             video: VideoView { camera: video, ..Default::default() }, held: false, held_by_them: false,
         };
         // in a call, the new one comes to the front when the phone says so (Focus)
@@ -215,21 +220,41 @@ impl State {
         self.changed();
     }
 
-    /// Forgets a call we dialled that the phone never took.
-    fn drop_dialled(&mut self) {
-        if self.call.as_ref().is_some_and(|c| c.id.is_none()) {
-            self.call = None;
+    /// Merges the calls that are up into a conference: a call of its own, which comes to the
+    /// front; the others end as they join.
+    pub fn merge(&mut self) {
+        let c = Call {
+            id: None, asked: { self.asked += 1; self.asked }, state: "calling", number: "Conference".into(), incoming: false, answered: None, codec: String::new(), offered_video: false,
+            video: VideoView::default(), held: false, held_by_them: false,
+        };
+        self.others.push(c);
+        if !self.send(Command::Merge) {
+            self.drop_dialled();
+            self.status = "not connected".into();
         }
-        self.others.retain(|c| c.id.is_some());
+        self.changed();
     }
 
-    /// A call by the phone's ID: one we know, else the one we've just dialled, which gets it.
-    fn call_mut(&mut self, id: CallId) -> Option<&mut Call> {
-        if !self.call.iter().chain(&self.others).any(|c| c.id == Some(id)) {
-            let c = self.call.iter_mut().chain(self.others.iter_mut()).find(|c| c.id.is_none())?;
-            c.id = Some(id);
-            return Some(c);
+    /// The first dial still waiting for its ID: the phone answers them in order.
+    fn first_dialled(&mut self) -> Option<&mut Call> {
+        let first = self.call.iter().chain(&self.others).filter(|c| c.id.is_none()).map(|c| c.asked).min()?;
+        self.call.iter_mut().chain(self.others.iter_mut()).find(|c| c.id.is_none() && c.asked == first)
+    }
+
+    /// Forgets the first dial still waiting: the phone couldn't start it.
+    fn drop_dialled(&mut self) {
+        let Some(first) = self.first_dialled().map(|c| c.asked) else { return };
+        if self.call.as_ref().is_some_and(|c| c.id.is_none() && c.asked == first) {
+            self.call = None;
+            if !self.others.is_empty() {
+                self.call = Some(self.others.remove(0));
+            }
         }
+        self.others.retain(|c| !(c.id.is_none() && c.asked == first));
+    }
+
+    /// A call by the phone's ID.
+    fn call_mut(&mut self, id: CallId) -> Option<&mut Call> {
         self.call.iter_mut().chain(self.others.iter_mut()).find(|c| c.id == Some(id))
     }
 
@@ -282,11 +307,21 @@ impl State {
         match r {
             Report::Event(e) => self.event(e),
             Report::Refused(why) => {
-                if self.call.iter().chain(&self.others).any(|c| c.id.is_none()) {
-                    self.drop_dialled();
-                } else if !self.handed.is_empty() {
+                if !self.handed.is_empty() {
                     self.mark_last(&why);
                 }
+                self.status = why;
+            }
+            Report::Started(id) => {
+                // a merge into the conference that's up: no new call after all
+                if self.call.iter().chain(&self.others).any(|c| c.id == Some(id)) {
+                    self.drop_dialled();
+                } else if let Some(c) = self.first_dialled() {
+                    c.id = Some(id);
+                }
+            }
+            Report::DialRefused(why) => {
+                self.drop_dialled();
                 self.status = why;
             }
             Report::TextId { id, .. } => {
@@ -337,7 +372,7 @@ impl State {
             }
             Event::Incoming { call, from, video } => {
                 let c = Call {
-                    id: Some(call), state: "ringing", number: from, incoming: true, answered: None, codec: String::new(), offered_video: video,
+                    id: Some(call), asked: 0, state: "ringing", number: from, incoming: true, answered: None, codec: String::new(), offered_video: video,
                     video: VideoView::default(), held: false, held_by_them: false,
                 };
                 if self.call.is_none() {
@@ -385,7 +420,7 @@ pub fn load(dir: PathBuf) -> Shared {
     let settings = Settings::load(&dir.join("settings.toml")).ok().flatten().unwrap_or_else(Settings::new);
     let history = std::fs::read(dir.join("history.json")).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
     let s = State {
-        dir, settings, version: 1, status: "not set up yet".into(), registered: false, number: String::new(), call: None, others: vec![], history,
+        dir, settings, version: 1, status: "not set up yet".into(), registered: false, number: String::new(), call: None, others: vec![], asked: 0, history,
         media: None, listener: 0, video: None, viewer: 0, handed: vec![], sending: BTreeMap::new(), commands: None, runner: 0, quit: false,
     };
     Arc::new((Mutex::new(s), Condvar::new()))

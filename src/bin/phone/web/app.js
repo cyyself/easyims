@@ -60,7 +60,7 @@ function renderOthers() {
       row.append(b);
     };
     if (o.incoming && o.state === "ringing") {
-      button("Answer", "go", () => { audioContext(); act("answer", { video: false }); });
+      button("Answer", "go", () => { audioContext(); act("answer", { video: false, id: o.id }); });
       button("Decline", "stop", () => act("hangup", { id: o.id }));
     } else {
       if (o.state === "talking" && o.id != null) button("Swap", "go", () => act("swap", { id: o.id }));
@@ -615,6 +615,7 @@ document.addEventListener("keydown", wake);
 
 $("camera").addEventListener("click", () => act("camera", { on: !state.call.video.camera }));
 $("hold").addEventListener("click", () => act("hold", { on: !state.call.held }));
+$("merge").addEventListener("click", () => act("merge"));
 $("stage-note").addEventListener("click", () => {
   vidError = "";
   if (vid) vid.camError = "";
@@ -681,6 +682,9 @@ function renderVideo(c, talking) {
     : v.receive ? (vid && vid.seen ? "" : "Waiting for their picture…") : "Their camera is off";
   $("camera").hidden = !talking;
   $("hold").hidden = !talking;
+  // two calls up or more: they can become one conference
+  const up = (talking ? 1 : 0) + (state.others || []).filter((o) => o.state === "talking").length;
+  $("merge").hidden = up < 2;
   $("hold").classList.toggle("on", !!c.held);
   $("hold-label").textContent = c.held ? "Resume" : "Hold";
   $("camera").classList.toggle("on", !v.camera);

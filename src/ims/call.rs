@@ -11,6 +11,8 @@ use crate::ims::sip::{self, Msg};
 use crate::sim::store::{is_emergency, AuthSource};
 use std::net::Ipv6Addr;
 
+pub(super) mod conf;
+
 const MAX_CALLS: usize = 100;
 const MAX_STREAMS: usize = 4;
 /// How long a call survives one side's tunnel being down.
@@ -139,8 +141,13 @@ pub struct Call {
     /// Requests we sent in each side's name (our UPDATEs): its later CSeqs move up by as many,
     /// and the versions in its o= lines.
     shift: [u32; 2],
+    /// Each side's last re-INVITE: its CSeq, and as we passed it on. Its ACK goes on with the
+    /// same number, whatever we sent in its name since.
+    invites: [Option<(u32, u32)>; 2],
     /// Whether the sound was checked once the call was answered.
     checked: bool,
+    /// Taken over by this conference: its far end's sound goes to the mixer, its SIP to us.
+    conf: Option<String>,
 }
 
 impl Call {
@@ -258,12 +265,12 @@ fn shift_cseq(m: &mut Msg, by: u32) {
         return;
     }
     if let Some((n, method)) = m.cseq().map(|(n, x)| (n, x.to_string())) {
-        m.set("CSeq", format!("{} {method}", n + by));
+        m.set("CSeq", format!("{} {method}", n.wrapping_add(by)));
     }
     let rack: Option<Vec<String>> = m.get("RAck").map(|r| r.split_whitespace().map(String::from).collect());
     if let Some([rseq, n, method]) = rack.as_deref() {
         if let Ok(n) = n.parse::<u32>() {
-            m.set("RAck", format!("{rseq} {} {method}", n + by));
+            m.set("RAck", format!("{rseq} {} {method}", n.wrapping_add(by)));
         }
     }
 }
@@ -299,7 +306,7 @@ fn sound_on(sdp: &str) -> String {
         if let Some(o) = l.strip_prefix("o=") {
             let mut w: Vec<String> = o.split(' ').map(String::from).collect();
             if let Some(v) = w.get_mut(2) {
-                *v = v.parse::<u64>().map_or(v.clone(), |n| (n + 1).to_string());
+                *v = v.parse::<u64>().map_or(v.clone(), |n| n.saturating_add(1).to_string());
             }
             out += &format!("o={}\r\n", w.join(" "));
         } else if l == "a=inactive" {
@@ -326,6 +333,9 @@ impl Ims {
             self.note(imsi, "emergency call refused", number.as_deref().unwrap_or(req.uri()), "");
             return self.reply(now, key, 403, "Emergency Calls Not Supported");
         }
+        if Self::is_factory(req.uri()) {
+            return self.create_conf(now, key, imsi);
+        }
         let Some(number) = number else { return self.reply(now, key, 404, "Not A Number") };
         let Some(callee) = auth.imsi(&number) else {
             log!("ims: nobody has the number {number}");
@@ -351,7 +361,8 @@ impl Ims {
         self.reply(now, key, 100, "Trying");
         let side = |imsi: &str, peer: Option<String>| Side { imsi: imsi.into(), peer, ..Side::default() };
         let sides = [side(imsi, self.peer_of(imsi)), side(&callee, self.peer_of(&callee))];
-        self.calls.insert(call_id.clone(), Call { sides, streams: vec![], offers: [None, None], before: None, answered: false, answered_at: None, seen: now, sent: [None, None], shift: [0, 0], checked: false });
+        let first = req.cseq().map(|c| (c.0, c.0));
+        self.calls.insert(call_id.clone(), Call { sides, streams: vec![], offers: [None, None], before: None, answered: false, answered_at: None, seen: now, sent: [None, None], shift: [0, 0], invites: [first, None], checked: false, conf: None });
         let contact = self.regs.get(&callee).map(|r| r.contact.clone());
         let hop = |i: &str| self.regs.get(i).map(|r| format!("<sip:[{}]:{}{};lr>", self.addr, if r.sec.is_some() { PS } else { SIP }, self.transport_param()));
         let (ours, theirs) = (hop(imsi), hop(&callee));
@@ -386,6 +397,9 @@ impl Ims {
 
     /// A request within a call. `key` is None for ACK.
     pub(super) fn in_call(&mut self, now: Time, key: Option<&str>, imsi: &str, req: Msg) {
+        if self.conf_request(now, key, imsi, &req) {
+            return;
+        }
         let call_id = req.get("Call-ID").unwrap().to_string();
         let from = self.calls.get(&call_id).and_then(|c| c.sides.iter().position(|s| s.imsi == imsi));
         let Some(from) = from else {
@@ -396,7 +410,18 @@ impl Ims {
         };
         let to = self.calls[&call_id].sides[1 - from].imsi.clone();
         let mut req = req;
-        shift_cseq(&mut req, self.calls[&call_id].shift[from]);
+        let c = self.calls.get_mut(&call_id).unwrap();
+        let mut by = c.shift[from];
+        match (req.method(), req.cseq().map(|x| x.0)) {
+            ("INVITE", Some(n)) => c.invites[from] = Some((n, n.wrapping_add(by))),
+            ("ACK", Some(n)) => {
+                if let Some((sent, passed)) = c.invites[from].filter(|i| i.0 == n) {
+                    by = passed.wrapping_sub(sent);
+                }
+            }
+            _ => {}
+        }
+        shift_cseq(&mut req, by);
         if !self.reachable(&to) {
             if let Some(k) = key {
                 self.reply(now, k, 480, "Not Registered");
@@ -446,8 +471,8 @@ impl Ims {
             let j = 1 - k;
             let c = self.calls.get_mut(call_id).unwrap();
             let Some(body) = c.sent[k].as_deref().map(sound_on) else { continue };
-            c.sides[j].cseq += 1;
-            c.shift[j] += 1;
+            c.sides[j].cseq = c.sides[j].cseq.wrapping_add(1);
+            c.shift[j] = c.shift[j].wrapping_add(1);
             let (to, me) = (&c.sides[k], &c.sides[j]);
             let mut m = Msg::request("UPDATE", &to.contact);
             m.add("Max-Forwards", "70").add("From", me.id.clone()).add("To", to.id.clone()).add("Call-ID", call_id);
@@ -697,6 +722,10 @@ impl Ims {
         for id in ids {
             let up = [0, 1].map(|i| self.reachable(&self.calls[&id].sides[i].imsi));
             let c = self.calls.get_mut(&id).unwrap();
+            // a conference's: it looks after them
+            if c.conf.is_some() {
+                continue;
+            }
             for i in 0..2 {
                 if up[i] {
                     c.sides[i].lost = None;
@@ -719,7 +748,7 @@ impl Ims {
             let (gone, left) = (&c.sides[1 - i], &c.sides[i]);
             let mut m = Msg::request("BYE", &left.contact);
             m.add("Max-Forwards", "70").add("From", gone.id.clone()).add("To", left.id.clone()).add("Call-ID", id);
-            m.add("CSeq", format!("{} BYE", gone.cseq + 1));
+            m.add("CSeq", format!("{} BYE", gone.cseq.wrapping_add(1)));
             m.add("Reason", "SIP;cause=503;text=\"Connection lost\"");
             let imsi = left.imsi.clone();
             self.send(now, &imsi, m, Owner::Nobody);
@@ -731,8 +760,9 @@ impl Ims {
     fn free_port(&self) -> Option<u16> {
         let n = (RTP.end - RTP.start) / 2;
         let start = u16::from_be_bytes(random()) % n;
+        let confs = self.conf_ports();
         (0..n).map(|i| RTP.start + 2 * ((start + i) % n))
-            .find(|p| self.calls.values().all(|c| c.streams.iter().all(|s| !s.port.contains(p))))
+            .find(|p| self.calls.values().all(|c| c.streams.iter().all(|s| !s.port.contains(p))) && !confs.contains(p))
     }
 
     /// Rewrites a session description from one side so that the other sends to the relay.
@@ -804,11 +834,19 @@ impl Ims {
 
     /// Passes on a media packet.
     pub(super) fn media(&mut self, now: Time, from: (Ipv6Addr, u16), port: u16, data: &[u8]) {
+        if self.conf_media(now, from, port, data) {
+            return;
+        }
         let base = port & !1;
         let mut started = None;
         for (id, c) in self.calls.iter_mut() {
             for (k, s) in c.streams.iter_mut().enumerate() {
                 let Some(side) = s.port.iter().position(|p| *p == base) else { continue };
+                // a call a conference took over: only its mixer takes sound, and nothing else is
+                // relayed (its video, the host's old stream)
+                if c.conf.is_some() {
+                    return;
+                }
                 let phone = self.regs.get(&c.sides[side].imsi).map(|r| prefix_of(&r.peer.0));
                 if phone != Some(prefix_of(&from.0)) {
                     return;

@@ -7,6 +7,9 @@
 use super::sdp::Codec;
 use std::collections::BTreeMap;
 
+/// Frames of delay beyond the jitter buffer's depth that make it skip ahead: 200 ms.
+const LATE: u64 = 10;
+
 /// The phone's sound: samples a second, and samples in 20 ms.
 pub const RATE: u32 = 32000;
 pub const FRAME: usize = 640;
@@ -398,10 +401,12 @@ impl Stream {
             return;
         }
         for (i, f) in frames.into_iter().enumerate() {
-            if self.buffer.len() < 50 {
-                self.buffer.insert(first + i as u64, f);
-                self.received += 1;
+            // full: the oldest goes, not the newest (else after a pause it'd play the old)
+            if self.buffer.len() >= 50 {
+                self.buffer.pop_first();
             }
+            self.buffer.insert(first + i as u64, f);
+            self.received += 1;
         }
     }
 
@@ -424,6 +429,16 @@ impl Stream {
             self.buffer.clear();
             return out;
         }
+        // well more than we keep waiting (nobody played it for a while, or it came in a burst):
+        // skip to the newest, `depth` behind, rather than stay late for the rest of the call
+        let next = match self.buffer.keys().last() {
+            Some(hi) if *hi >= next + self.depth + LATE => {
+                let start = hi + 1 - self.depth;
+                self.buffer.retain(|k, _| *k >= start);
+                start
+            }
+            _ => next,
+        };
         self.play = Some(next + 1);
         let frame = self.buffer.remove(&next);
         if frame.is_none() {

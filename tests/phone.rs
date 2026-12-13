@@ -62,6 +62,17 @@ fn dev(lab: &Lab, s: &ue::sim::Sim, n: u8) -> Dev {
     Dev { p: Phone::new(cfg, lab.now), n, seen: vec![] }
 }
 
+/// A phone that speaks only these codecs.
+fn dev_with(lab: &Lab, s: &ue::sim::Sim, n: u8, audio: easyims::phone::sdp::Audio) -> Dev {
+    let mut d = dev(lab, s, n);
+    let cfg = Config {
+        imsi: s.imsi.clone(), ki: s.ki.clone().try_into().unwrap(), opc: s.opc.clone().try_into().unwrap(),
+        mnc_len: 2, sqn: [0; 32], smsc: easyims::config::SMS_CENTRE.into(), video_kbps: 0, no_report_blocks: false, video_level: 0, audio,
+    };
+    d.p = Phone::new(cfg, lab.now);
+    d
+}
+
 /// Runs the lab and phones for `ms` milliseconds.
 fn run(lab: &mut Lab, devs: &mut [&mut Dev], ms: u64) {
     let end = lab.now + ms;
@@ -418,6 +429,127 @@ fn call_waiting_and_swap() {
     run(&mut lab, &mut [&mut a, &mut b, &mut c], 1_000);
     assert_eq!(a.p.call_state(), Some((ab2, CallState::Talking)));
     assert_eq!(a.p.calls().len(), 2);
+}
+
+/// What each phone heard in the last half of a second of each sending its own tone
+/// (300 Hz, 650 Hz, 1000 Hz...).
+fn listen(lab: &mut Lab, devs: &mut [&mut Dev]) -> Vec<Vec<i16>> {
+    let tone = |n: usize, i: usize| -> [i16; 640] {
+        let f = 300.0 + 350.0 * n as f32;
+        std::array::from_fn(|k| ((((i * 640 + k) as f32) * f * std::f32::consts::TAU / 32000.0).sin() * 6000.0) as i16)
+    };
+    let mut heard = vec![vec![]; devs.len()];
+    for i in 0..50 {
+        for (n, d) in devs.iter_mut().enumerate() {
+            d.p.send_audio(&tone(n, i));
+        }
+        run(lab, devs, 20);
+        for (n, d) in devs.iter_mut().enumerate() {
+            heard[n].extend(d.p.take_audio());
+        }
+    }
+    heard.into_iter().map(|h| h[h.len() / 2..].to_vec()).collect()
+}
+
+/// How strong a frequency is in a sound.
+fn power(s: &[i16], f: f32) -> f64 {
+    let (mut re, mut im) = (0f64, 0f64);
+    for (k, x) in s.iter().enumerate() {
+        let w = (k as f32 * f * std::f32::consts::TAU / 32000.0) as f64;
+        re += *x as f64 * w.cos();
+        im += *x as f64 * w.sin();
+    }
+    (re * re + im * im) / (s.len() as f64 * s.len() as f64)
+}
+
+/// Merging two calls into a conference, between phones with different codecs (AMR, AMR-WB,
+/// and EVS when built with it): each hears the other two and not itself; members leave.
+#[test]
+fn merged_into_a_conference() {
+    use easyims::phone::sdp::Audio;
+    let (mut lab, sims) = Lab::new(&["1001", "1002", "1003", "1004"]);
+    let mut a = dev(&lab, &sims[0], 1);
+    let mut b = dev_with(&lab, &sims[1], 2, Audio { evs: false, amr_wb: false, amr: true });
+    let mut c = dev_with(&lab, &sims[2], 3, Audio { evs: false, amr_wb: true, amr: false });
+    run(&mut lab, &mut [&mut a, &mut b, &mut c], 2_000);
+    a.p.dial("1002").unwrap();
+    run(&mut lab, &mut [&mut a, &mut b, &mut c], 1_000);
+    b.p.answer().unwrap();
+    run(&mut lab, &mut [&mut a, &mut b, &mut c], 500);
+    a.p.dial("1003").unwrap();
+    run(&mut lab, &mut [&mut a, &mut b, &mut c], 1_000);
+    c.p.answer().unwrap();
+    run(&mut lab, &mut [&mut a, &mut b, &mut c], 1_000);
+    assert!(a.seen.iter().any(|e| matches!(e, Ev::Answered { codec, .. } if codec == "AMR")), "{:?}", a.seen);
+    assert!(a.seen.iter().any(|e| matches!(e, Ev::Answered { codec, .. } if codec == "AMR-WB")), "{:?}", a.seen);
+    let conf = a.p.merge().unwrap();
+    run(&mut lab, &mut [&mut a, &mut b, &mut c], 2_000);
+    // a's two calls are over, the conference is all it has; b and c are still in their calls
+    assert_eq!(a.p.calls(), vec![(conf, CallState::Talking)], "{:?}", a.seen);
+    assert_eq!(a.seen.iter().filter(|e| matches!(e, Ev::Ended { .. })).count(), 2, "{:?}", a.seen);
+    assert_eq!(b.p.call_state().map(|c| c.1), Some(CallState::Talking));
+    assert_eq!(c.p.call_state().map(|c| c.1), Some(CallState::Talking));
+    let h = listen(&mut lab, &mut [&mut a, &mut b, &mut c]);
+    let tones = [300.0, 650.0, 1000.0];
+    for (n, heard) in h.iter().enumerate() {
+        let p: Vec<f64> = tones.iter().map(|f| power(heard, *f)).collect();
+        for (k, pk) in p.iter().enumerate() {
+            if k == n {
+                assert!(*pk < 1000.0, "phone {n} hears itself: {p:?}");
+            } else {
+                assert!(*pk > 20_000.0, "phone {n} doesn't hear phone {k}: {p:?}");
+            }
+        }
+    }
+    // a fourth call, merged: it joins the same conference
+    let mut d = dev(&lab, &sims[3], 4);
+    run(&mut lab, &mut [&mut a, &mut b, &mut c, &mut d], 2_000);
+    a.p.dial("1004").unwrap();
+    run(&mut lab, &mut [&mut a, &mut b, &mut c, &mut d], 1_000);
+    d.p.answer().unwrap();
+    run(&mut lab, &mut [&mut a, &mut b, &mut c, &mut d], 1_000);
+    assert_eq!(a.p.merge().unwrap(), conf, "the conference we have");
+    run(&mut lab, &mut [&mut a, &mut b, &mut c, &mut d], 2_000);
+    assert_eq!(a.p.calls(), vec![(conf, CallState::Talking)], "{:?}", a.seen);
+    let h = listen(&mut lab, &mut [&mut a, &mut b, &mut c, &mut d]);
+    let p: Vec<f64> = [300.0, 650.0, 1000.0].iter().map(|f| power(&h[3], *f)).collect();
+    assert!(p.iter().all(|x| *x > 20_000.0), "d hears a, b and c: {p:?}");
+    assert!(power(&h[1], 1350.0) > 20_000.0, "b hears d");
+    d.p.hang_up();
+    run(&mut lab, &mut [&mut a, &mut b, &mut c, &mut d], 1_000);
+    // b leaves: a and c go on
+    b.p.hang_up();
+    run(&mut lab, &mut [&mut a, &mut b, &mut c], 1_000);
+    let h = listen(&mut lab, &mut [&mut a, &mut b, &mut c]);
+    assert!(power(&h[0], 1000.0) > 20_000.0 && power(&h[2], 300.0) > 20_000.0, "a and c after b left");
+    assert!(power(&h[1], 300.0) < 1000.0, "b hears nothing");
+    // the host leaves: the conference ends
+    a.p.hang_up();
+    run(&mut lab, &mut [&mut a, &mut b, &mut c], 1_000);
+    assert!(c.p.call_state().is_none(), "{:?}", c.seen);
+}
+
+/// Two calls waiting: answering one answers that one, whatever order they're kept in.
+#[test]
+fn answers_the_waiting_call_asked_for() {
+    let (mut lab, sims) = Lab::new(&["1001", "1002", "1003", "1004"]);
+    let (mut a, mut b, mut c, mut d) = (dev(&lab, &sims[0], 1), dev(&lab, &sims[1], 2), dev(&lab, &sims[2], 3), dev(&lab, &sims[3], 4));
+    run(&mut lab, &mut [&mut a, &mut b, &mut c, &mut d], 2_000);
+    b.p.dial("1001").unwrap();
+    run(&mut lab, &mut [&mut a, &mut b, &mut c, &mut d], 1_000);
+    a.p.answer().unwrap();
+    run(&mut lab, &mut [&mut a, &mut b, &mut c, &mut d], 500);
+    c.p.dial("1001").unwrap();
+    run(&mut lab, &mut [&mut a, &mut b, &mut c, &mut d], 500);
+    d.p.dial("1001").unwrap();
+    run(&mut lab, &mut [&mut a, &mut b, &mut c, &mut d], 1_000);
+    let incoming: Vec<(u32, String)> = a.seen.iter().filter_map(|e| match e { Ev::Incoming { call, from, .. } => Some((*call, from.clone())), _ => None }).collect();
+    let from_d = incoming.iter().find(|i| i.1 == "1004").unwrap().0;
+    a.p.answer_call(from_d, false).unwrap();
+    run(&mut lab, &mut [&mut a, &mut b, &mut c, &mut d], 1_000);
+    assert_eq!(a.p.call_state(), Some((from_d, CallState::Talking)));
+    assert!(d.seen.iter().any(|e| matches!(e, Ev::Answered { .. })), "d is answered");
+    assert!(!c.seen.iter().any(|e| matches!(e, Ev::Answered { .. })), "c still rings");
 }
 
 /// AMR (narrowband) when the other phone has nothing else: a tone survives 32 -> 8 -> 32 kHz.

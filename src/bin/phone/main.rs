@@ -41,6 +41,7 @@ const HELP: &str = "easyims-phone - a Wi-Fi Calling phone with a virtual SIM
   easyims-phone camera on|off   in a video call (on adds video to a call)
   easyims-phone hold on|off     puts the call on hold, or takes it off
   easyims-phone swap            to the call on hold; the one in front goes on hold
+  easyims-phone merge           the calls that are up, into a conference
   easyims-phone hangup
   easyims-phone text NUMBER MESSAGE
   easyims-phone quit
@@ -341,6 +342,7 @@ fn run(args: &[String]) -> Result<(), String> {
         ["camera", on @ ("on" | "off")] => post("/api/camera", serde_json::json!({ "on": on == "on" })).map(|_| ()),
         ["hold", on @ ("on" | "off")] => post("/api/hold", serde_json::json!({ "on": on == "on" })).map(|_| ()),
         ["hangup"] => post("/api/hangup", serde_json::json!({})).map(|_| ()),
+        ["merge"] => post("/api/merge", serde_json::json!({})).map(|_| ()),
         ["swap"] => {
             // to the first call waiting on hold
             let view = call_api(&need()?, "GET", "/api/state?since=0", &serde_json::json!({}))?;

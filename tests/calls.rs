@@ -478,6 +478,14 @@ fn sound_switched_on_when_nobody_does() {
     assert!(a.quiet(&mut lab) && b.quiet(&mut lab), "the answers aren't passed on");
     sound(&mut lab, &mut a, &mut b, to_a, to_b);
 
+    // the caller ACKs the 200 again (as when its first ACK was lost): still its INVITE's number,
+    // though our UPDATE in its name took the next
+    let last = std::mem::replace(&mut da.cseq, 1);
+    da.send(&mut lab, &mut a, "ACK", "", &[]);
+    da.cseq = last;
+    let ack = b.next(&mut lab);
+    assert_eq!((ack.method(), ack.get("CSeq")), ("ACK", "1 ACK"));
+
     // the caller's next request comes after our UPDATE in its name; its answer, as it numbered it
     da.send(&mut lab, &mut a, "BYE", "", &[]);
     let bye = b.next(&mut lab);
@@ -539,4 +547,117 @@ fn calls_go_over_tcp() {
     let inv = b.next(&mut lab);
     assert!(inv.tcp, "sent over TCP");
     assert!(inv.all("Record-Route").iter().all(|r| r.contains(";transport=tcp;lr")), "{:?}", inv.all("Record-Route"));
+}
+
+/// The first message waiting at a phone that `f` picks; the others stay.
+fn take(lab: &mut Lab, p: &mut Phone, what: &str, f: impl Fn(&ue::ims::Sip) -> bool) -> ue::ims::Sip {
+    for _ in 0..50 {
+        p.pump(lab);
+        if let Some(i) = p.got.iter().position(&f) {
+            return p.got.remove(i).unwrap();
+        }
+        lab.advance(20);
+    }
+    panic!("phone {} never got {what}; it has {:?}", p.number, p.got.iter().map(|m| m.first.clone()).collect::<Vec<_>>());
+}
+
+/// Merging as an iPhone does (TS 24.147): an INVITE to the conference factory that offers no
+/// sound until its resources are ready, then a REFER of its call with Replaces. The server
+/// answers as the focus, switches the sound on, takes over the other phone's end of the call,
+/// says how the REFER went, hangs up the old call, and tells subscribers who's in it.
+#[test]
+fn merging_like_an_iphone() {
+    let (mut lab, sims) = Lab::new(&["1001", "1002", "1003"]);
+    let mut a = Phone::ready(&mut lab, &sims[0], 1, "1001", udp());
+    let mut b = Phone::ready(&mut lab, &sims[1], 2, "1002", udp());
+    let mut c = Phone::ready(&mut lab, &sims[2], 3, "1003", udp());
+    let (da, _) = talk(&mut lab, &mut a, &mut b, &format!("sip:1002@{DOMAIN}"));
+    let factory = format!("sip:mmtel@conf-factory.{DOMAIN}");
+    let offer = sdp(a.me(), 5010, "a=inactive\r\n");
+    let mut dc = invite(&mut lab, &mut a, &factory, &offer);
+    let ok = take(&mut lab, &mut a, "the focus's 200", |m| m.code() >= 200);
+    assert_eq!(ok.code(), 200, "{:?}", ok.first);
+    let contact = ok.get("Contact").to_string();
+    assert!(contact.contains(";isfocus") && contact.contains("sip:conf-"), "{contact}");
+    let body = String::from_utf8_lossy(&ok.body).to_string();
+    assert!(body.contains("a=inactive") && body.contains("AMR-WB/16000"), "{body}");
+    dc.remote = ok.get("To").into();
+    dc.target = contact.split('>').next().unwrap().trim_start_matches('<').into();
+    let last = std::mem::replace(&mut dc.cseq, 1);
+    dc.send(&mut lab, &mut a, "ACK", "", &[]);
+    dc.cseq = last;
+    // now the sound goes on: an UPDATE, sendrecv, both ends ready
+    let up = take(&mut lab, &mut a, "an UPDATE", |m| m.method() == "UPDATE");
+    let offer = String::from_utf8_lossy(&up.body).to_string();
+    assert!(offer.contains("a=sendrecv") && offer.contains("a=curr:qos local sendrecv"), "{offer}");
+    a.respond(&mut lab, &up, 200, "OK", SDP, sdp(a.me(), 5010, "a=sendrecv\r\n").as_bytes());
+
+    // the call with b, REFERred to the conference: not with tags that aren't the call's
+    let tag = |h: &str| h.split("tag=").nth(1).unwrap().split(';').next().unwrap().to_string();
+    let wrong = format!("<sip:1002@{DOMAIN}?replaces={}%3Bto-tag%3Dnope%3Bfrom-tag%3D{}>", da.call_id, tag(&da.local));
+    let extra = format!("Refer-To: {wrong}\r\nContact: {}\r\n", a.contact());
+    dc.send(&mut lab, &mut a, "REFER", &extra, &[]);
+    assert_eq!(take(&mut lab, &mut a, "403", |m| m.get("CSeq").ends_with("REFER")).code(), 403);
+    assert!(b.quiet(&mut lab), "b hears nothing of it");
+    let to = format!("<sip:1002@{DOMAIN}?Replaces={}%3Bto-tag%3D{}%3Bfrom-tag%3D{}>", da.call_id, tag(&da.remote), tag(&da.local));
+    let extra = format!("Refer-To: {to}\r\nContact: {}\r\n", a.contact());
+    dc.send(&mut lab, &mut a, "REFER", &extra, &[]);
+    assert_eq!(take(&mut lab, &mut a, "202", |m| m.get("CSeq").ends_with("REFER")).code(), 202);
+    let trying = take(&mut lab, &mut a, "a NOTIFY", |m| m.method() == "NOTIFY");
+    assert!(String::from_utf8_lossy(&trying.body).starts_with("SIP/2.0 100"));
+    assert!(trying.get("Event").starts_with("refer"));
+    a.respond(&mut lab, &trying, 200, "OK", "", &[]);
+    // b's end is taken over: its sound now goes to the mixer
+    let u = take(&mut lab, &mut b, "an UPDATE", |m| m.method() == "UPDATE");
+    assert_eq!(u.get("Call-ID"), da.call_id);
+    assert!(u.get("Contact").contains("isfocus"));
+    let to_mixer = sdp_target_any(&u);
+    // the session b has, its payload types unchanged (RFC 3264 8.3.2), sound both ways
+    let reoffer = String::from_utf8_lossy(&u.body).to_string();
+    assert!(reoffer.contains("RTP/AVP 98 99") && reoffer.contains("a=rtpmap:98 AMR-WB/16000") && !reoffer.contains("a=inactive"), "{reoffer}");
+    b.respond(&mut lab, &u, 200, "OK", SDP, sdp(b.me(), 6000, "").as_bytes());
+    let done = take(&mut lab, &mut a, "the last NOTIFY", |m| m.method() == "NOTIFY");
+    assert!(String::from_utf8_lossy(&done.body).starts_with("SIP/2.0 200"), "{:?}", String::from_utf8_lossy(&done.body));
+    assert!(done.get("Subscription-State").starts_with("terminated"));
+    a.respond(&mut lab, &done, 200, "OK", "", &[]);
+    // a's old call with b is over
+    let bye = take(&mut lab, &mut a, "a BYE", |m| m.method() == "BYE");
+    assert_eq!(bye.get("Call-ID"), da.call_id);
+    a.respond(&mut lab, &bye, 200, "OK", "", &[]);
+    assert!(b.got.iter().all(|m| m.method() != "BYE"), "b stays in its call");
+    // b gets the conference's sound, in its codec
+    lab.advance(200);
+    b.pump(&mut lab);
+    let from_mixer: Vec<_> = b.rtp.iter().filter(|(_, to, d)| *to == 6000 && d.len() > 12 && d[1] & 0x7f == 98).collect();
+    assert!(from_mixer.len() >= 5, "{} packets", from_mixer.len());
+    assert_eq!(to_mixer.0, b.t.pcscf());
+
+    // who's in it (RFC 4575): not for someone outside it
+    let conf_uri = dc.target.clone();
+    let sub = c.request("SUBSCRIBE", &conf_uri, &format!("<{conf_uri}>"));
+    let text = format!("{sub}Event: conference\r\nExpires: 600\r\nContact: {}\r\nContent-Length: 0\r\n\r\n", c.contact());
+    c.send_sip(&mut lab, &text, &[]);
+    assert_eq!(take(&mut lab, &mut c, "403", |m| m.get("CSeq").ends_with("SUBSCRIBE")).code(), 403);
+    // in the conference's own dialog
+    let extra = format!("Event: conference\r\nExpires: 600\r\nContact: {}\r\n", a.contact());
+    dc.send(&mut lab, &mut a, "SUBSCRIBE", &extra, &[]);
+    assert_eq!(take(&mut lab, &mut a, "200 to SUBSCRIBE", |m| m.get("CSeq").ends_with("SUBSCRIBE")).code(), 200);
+    let info = take(&mut lab, &mut a, "conference info", |m| m.method() == "NOTIFY" && m.get("Event") == "conference");
+    let xml = String::from_utf8_lossy(&info.body).to_string();
+    assert!(xml.contains("tel:1001") && xml.contains("tel:1002") && xml.contains("<user-count>2</user-count>"), "{xml}");
+    a.respond(&mut lab, &info, 200, "OK", "", &[]);
+
+    // a hangs up the conference: b's call ends too
+    dc.send(&mut lab, &mut a, "BYE", "", &[]);
+    assert_eq!(take(&mut lab, &mut a, "200 to BYE", |m| m.get("CSeq").ends_with("BYE")).code(), 200);
+    let gone = take(&mut lab, &mut b, "a BYE", |m| m.method() == "BYE");
+    assert_eq!(gone.get("Call-ID"), da.call_id);
+}
+
+/// Where an SDP says to send sound, whatever its codecs.
+fn sdp_target_any(m: &ue::ims::Sip) -> (Ipv6Addr, u16) {
+    let s = String::from_utf8_lossy(&m.body);
+    let a = s.lines().find_map(|l| l.strip_prefix("c=IN IP6 ")).unwrap().parse().unwrap();
+    let p = s.lines().find_map(|l| l.strip_prefix("m=audio ")).unwrap().split(' ').next().unwrap().parse().unwrap();
+    (a, p)
 }

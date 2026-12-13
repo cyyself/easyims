@@ -14,6 +14,8 @@ pub enum Command {
     DialVideo(String),
     Answer,
     AnswerVideo,
+    /// Answers one call of several that ring, with video or without.
+    AnswerCall(super::engine::CallId, bool),
     /// Our camera on or off in a call.
     Camera(bool),
     /// The call on hold, or off it.
@@ -25,6 +27,8 @@ pub enum Command {
     HangUpCall(super::engine::CallId),
     /// Brings a call on hold to the front, off hold; the one there goes on hold.
     Swap(super::engine::CallId),
+    /// The calls that are up, merged into a conference.
+    Merge,
     /// A key pressed during a call: 0-9, * or #.
     Press(char),
     Text { to: String, text: String },
@@ -38,6 +42,10 @@ pub enum Report {
     Event(Event),
     /// A command failed at once, such as dialling an emergency number.
     Refused(String),
+    /// A call we dialled (or a conference we started) has this ID; or it couldn't start. In the
+    /// order they were asked for.
+    Started(super::engine::CallId),
+    DialRefused(String),
     /// A text got this ID; its result comes as `Event::TextSent`.
     TextId { to: String, id: u32 },
     Stopped,
@@ -113,8 +121,9 @@ fn run(
             match commands.try_recv() {
                 Ok(c @ (Command::Dial(_) | Command::DialVideo(_))) => {
                     let (Command::Dial(n) | Command::DialVideo(n)) = &c else { unreachable!() };
-                    if let Err(e) = p.dial_with(n, matches!(c, Command::DialVideo(_))) {
-                        report(Report::Refused(e));
+                    match p.dial_with(n, matches!(c, Command::DialVideo(_))) {
+                        Ok(id) => report(Report::Started(id)),
+                        Err(e) => report(Report::DialRefused(e)),
                     }
                 }
                 Ok(c @ (Command::Answer | Command::AnswerVideo)) => {
@@ -135,6 +144,15 @@ fn run(
                 Ok(Command::KeyFrame) => p.request_keyframe(),
                 Ok(Command::HangUp) => p.hang_up(),
                 Ok(Command::HangUpCall(id)) => p.hang_up_call(id),
+                Ok(Command::Merge) => match p.merge() {
+                    Ok(id) => report(Report::Started(id)),
+                    Err(e) => report(Report::DialRefused(e)),
+                },
+                Ok(Command::AnswerCall(id, video)) => {
+                    if let Err(e) = p.answer_call(id, video) {
+                        report(Report::Refused(e));
+                    }
+                }
                 Ok(Command::Swap(id)) => {
                     if let Err(e) = p.swap_to(id) {
                         report(Report::Refused(e));

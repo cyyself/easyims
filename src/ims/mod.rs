@@ -91,6 +91,8 @@ enum Owner {
     Sms(u64),
     /// Our own UPDATE that switches a call's sound on: the call, and the side it went to.
     Update(String, usize),
+    /// A conference's UPDATE: the conference, and the call (or its own dialog's Call-ID).
+    Conf(String, String),
 }
 
 pub struct Ims {
@@ -120,6 +122,8 @@ pub struct Ims {
     capture_names: HashMap<[u8; 8], String>,
     /// Calls by Call-ID.
     calls: HashMap<String, call::Call>,
+    /// Conferences by ID (conf-...).
+    confs: HashMap<String, call::conf::Conf>,
     server: HashMap<String, ServerTx>,
     client: HashMap<String, ClientTx>,
     /// Phones registered with other servers, by IMSI.
@@ -178,6 +182,7 @@ impl Ims {
             capture: None,
             capture_names: HashMap::new(),
             calls: HashMap::new(),
+            confs: HashMap::new(),
             server: HashMap::new(),
             client: HashMap::new(),
             remote: HashMap::new(),
@@ -296,7 +301,9 @@ impl Ims {
         };
         match &method[..] {
             "CANCEL" => self.cancel(now, &key, &invite_key),
-            "SUBSCRIBE" if !in_dialog || !self.calls.contains_key(self.server[&key].req.get("Call-ID").unwrap()) => self.subscribe(now, &key, &imsi),
+            "SUBSCRIBE" if !in_dialog || !self.calls.contains_key(self.server[&key].req.get("Call-ID").unwrap()) || Self::conference_event(&self.server[&key].req) => {
+                self.subscribe(now, &key, &imsi)
+            }
             "MESSAGE" if Self::is_sms(&self.server[&key].req) => self.sms(now, &key, &imsi, auth),
             _ if in_dialog => {
                 let m = self.server[&key].req.clone();
@@ -304,8 +311,14 @@ impl Ims {
             }
             "INVITE" => self.invite(now, &key, &imsi, auth),
             "OPTIONS" => self.reply(now, &key, 200, "OK"),
+            "REFER" => self.conf_refer_out(now, &key, &imsi),
             _ => self.reply(now, &key, 405, "Method Not Allowed"),
         }
+    }
+
+    /// A SUBSCRIBE to a conference's event package: ours, whatever dialog it's in.
+    fn conference_event(m: &Msg) -> bool {
+        m.get("Event").and_then(|e| e.split(';').next()).is_some_and(|e| e.trim().eq_ignore_ascii_case("conference"))
     }
 
     /// The registered phone a message came from, judged by its SA or its tunnel, never by what it says.
@@ -553,6 +566,7 @@ impl Ims {
             Owner::Sms(id) => self.sms_response(now, id, m.code()),
             Owner::Phone(key) => self.call_response(now, &key, m),
             Owner::Update(call, side) => self.update_response(call, side, m),
+            Owner::Conf(conf, call) => self.conf_response(now, conf, call, m),
         }
     }
 
@@ -613,6 +627,7 @@ impl Ims {
         self.expire_registrations(now);
         self.expire_remote(now);
         self.poll_calls(now);
+        self.poll_confs(now);
         self.poll_sms(now);
         self.write_capture();
         let due: Vec<SetId> = self.stale.iter().filter(|s| now >= s.0).map(|s| s.1).collect();

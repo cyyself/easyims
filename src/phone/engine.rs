@@ -152,6 +152,11 @@ struct Call {
     hold_agreed: bool,
     /// As last reported (Event::Hold).
     hold_shown: Option<(bool, bool)>,
+    /// A conference of ours (TS 24.147): the calls to bring into it (REFER) once it's answered
+    /// and they're settled on hold, and when it was answered.
+    conference: bool,
+    merge: Vec<CallId>,
+    merge_from: Option<Time>,
 }
 
 /// A call's video.
@@ -341,8 +346,12 @@ pub struct Phone {
     /// The others: on hold, or waiting to be answered. Whatever concerns one of them is done
     /// with it in front for the while (on_call).
     parked: Vec<Call>,
-    /// The call in front as last reported (Event::Focus).
+    /// The call in front as last reported (Event::Focus); and as it is outside on_call, which
+    /// brings others forward only for the while.
     focus_shown: Option<Option<CallId>>,
+    front: Option<CallId>,
+    /// RTP ports of calls set aside by on_call and aside meanwhile: not free for a new call.
+    hidden: Vec<u16>,
     next_call: CallId,
     txs: Vec<ClientTx>,
     /// Answers we gave, by branch and method, for retransmitted requests.
@@ -360,6 +369,11 @@ pub struct Phone {
 
 fn uri_in(v: &str) -> String {
     sip::uri_of(v).to_string()
+}
+
+/// A URI header's value, %-escaped (RFC 3261 25.1).
+fn escape(v: &str) -> String {
+    v.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.!~*'()@:+$/".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 /// Our direction while we hold a call: we take nothing (TS 24.610 4.5.2.1).
@@ -391,7 +405,7 @@ impl Phone {
         Phone {
             impu: format!("sip:{}@{domain}", cfg.imsi),
             tunnel: Tunnel::new(nai, now), cfg, sim, net: None, domain, number: String::new(), service_route: vec![],
-            reg: Reg::None, flow: None, verify: None, reg_call_id: sip_token(), reg_cseq: 0, reg_tag: sip_token(), call: None, parked: vec![], focus_shown: None, next_call: 1, txs: vec![],
+            reg: Reg::None, flow: None, verify: None, reg_call_id: sip_token(), reg_cseq: 0, reg_tag: sip_token(), call: None, parked: vec![], focus_shown: None, front: None, hidden: vec![], next_call: 1, txs: vec![],
             answered: VecDeque::new(), sending: vec![], next_text: 1, rp_ref: crate::base::crypto::random::<1>()[0], tp_mr: 0,
             concat_ref: crate::base::crypto::random::<1>()[0], parts: HashMap::new(), events: VecDeque::new(), now,
         }
@@ -412,7 +426,7 @@ impl Phone {
 
     /// Every call, the one in front first.
     pub fn calls(&self) -> Vec<(CallId, CallState)> {
-        self.call.iter().chain(&self.parked).map(|c| (c.id, c.state)).collect()
+        self.call.iter().chain(&self.parked).filter(|c| !c.cancelled).map(|c| (c.id, c.state)).collect()
     }
 
     /// Runs `f` with call `id` in front, and puts back the one that was; None if there's no such
@@ -423,9 +437,16 @@ impl Phone {
         }
         let i = self.parked.iter().position(|c| c.id == id)?;
         let before = self.call.replace(self.parked.remove(i));
+        let hid = before.as_ref().map(|c| c.rtp_port);
+        self.hidden.extend(hid);
         let r = f(self);
+        if hid.is_some() {
+            self.hidden.pop();
+        }
+        // back where it was among the others, so their order means something
         if let Some(c) = std::mem::replace(&mut self.call, before) {
-            self.parked.push(c);
+            let at = i.min(self.parked.len());
+            self.parked.insert(at, c);
         }
         Some(r)
     }
@@ -433,7 +454,12 @@ impl Phone {
     /// Runs `f` with no call in front: a call it starts is parked.
     fn aside<R>(&mut self, f: impl FnOnce(&mut Phone) -> R) -> R {
         let before = self.call.take();
+        let hid = before.as_ref().map(|c| c.rtp_port);
+        self.hidden.extend(hid);
         let r = f(self);
+        if hid.is_some() {
+            self.hidden.pop();
+        }
         if let Some(c) = std::mem::replace(&mut self.call, before) {
             self.parked.push(c);
         }
@@ -452,8 +478,9 @@ impl Phone {
         let Some(i) = self.parked.iter().position(|c| c.id == id) else { return false };
         let c = self.parked.remove(i);
         if let Some(old) = self.call.replace(c) {
-            self.parked.push(old);
+            self.parked.insert(i, old);
         }
+        self.front = Some(id);
         true
     }
 
@@ -462,7 +489,7 @@ impl Phone {
     fn free_port(&self) -> u16 {
         loop {
             let p = 30000 + 4 * (crate::base::crypto::random_spi() % 5000) as u16;
-            if self.call.iter().chain(&self.parked).all(|c| c.rtp_port != p) {
+            if self.call.iter().chain(&self.parked).all(|c| c.rtp_port != p) && !self.hidden.contains(&p) {
                 return p;
             }
         }
@@ -475,6 +502,16 @@ impl Phone {
         }
     }
 
+    /// For another call: the one in front goes on hold, or if we're still dialling it, it's
+    /// cancelled (else it could be answered behind our back, and not on hold).
+    fn leave_front(&mut self) {
+        if self.call.as_ref().is_some_and(|c| c.state == CallState::Calling) {
+            self.hang_up();
+        } else {
+            self.hold_front();
+        }
+    }
+
     /// Answers a ringing call: the one in front, or one waiting while we're in another call,
     /// which is put on hold.
     pub fn answer_call(&mut self, id: CallId, video: bool) -> Result<(), String> {
@@ -482,7 +519,7 @@ impl Phone {
             return Err("no such call ringing".into());
         }
         if self.call.as_ref().is_some_and(|c| c.id != id) {
-            self.hold_front();
+            self.leave_front();
         }
         self.bring(id);
         self.answer_with(video)
@@ -499,7 +536,7 @@ impl Phone {
             return Err("no such call".into());
         }
         if self.call.as_ref().is_some_and(|c| c.id != id) {
-            self.hold_front();
+            self.leave_front();
         }
         self.bring(id);
         self.set_hold(false)
@@ -508,11 +545,14 @@ impl Phone {
     /// Once the call in front has ended, the next one comes forward (still on hold, if it is),
     /// one that's up before one ringing; and the page hears which is in front.
     fn refocus(&mut self) {
-        if self.call.is_none() && !self.parked.is_empty() {
-            let i = self.parked.iter().position(|c| c.state == CallState::Talking).unwrap_or(0);
-            self.call = Some(self.parked.remove(i));
+        if self.call.is_none() {
+            let up = self.parked.iter().position(|c| c.state == CallState::Talking && !c.cancelled);
+            if let Some(i) = up.or_else(|| self.parked.iter().position(|c| !c.cancelled)) {
+                self.call = Some(self.parked.remove(i));
+            }
         }
         let now = self.call.as_ref().map(|c| c.id);
+        self.front = now;
         if self.focus_shown != Some(now) {
             self.focus_shown = Some(now);
             self.events.push_back(Event::Focus { call: now });
@@ -537,12 +577,14 @@ impl Phone {
 
     /// Goes offline: deregisters if it can, and closes the tunnel.
     pub fn shut_down(&mut self) {
+        // hang-ups first, while we're still registered, and out before the tunnel closes
+        for id in self.ids() {
+            self.hang_up_call(id);
+        }
+        self.flush();
         if self.registered() {
             self.register(0);
             self.flush();
-        }
-        for id in self.ids() {
-            self.hang_up_call(id);
         }
         self.tunnel.close();
         self.net = None;
@@ -578,6 +620,7 @@ impl Phone {
                 p.video_tick();
             });
         }
+        self.merge_now();
         self.refocus();
         self.flush();
     }
@@ -1047,13 +1090,88 @@ impl Phone {
         if !number.chars().all(|c| c.is_ascii_digit() || "+*#".contains(c)) || number.is_empty() || number.len() > 20 {
             return Err("not a phone number".into());
         }
+        let uri = if number.starts_with('+') { format!("tel:{number}") } else { format!("sip:{number}@{};user=phone", self.domain) };
+        self.start_call(uri, video, vec![])
+    }
+
+    /// Merges the calls that are up into a conference (TS 24.147): a call to the conference
+    /// factory, which the calls are then REFERred to. The network ends them as they join.
+    /// With a conference of ours up already, the other calls join it instead.
+    pub fn merge(&mut self) -> Result<CallId, String> {
+        let all: Vec<&Call> = self.call.iter().chain(&self.parked).filter(|c| !c.cancelled && c.state == CallState::Talking).collect();
+        let conf = all.iter().find(|c| c.conference).map(|c| c.id);
+        let up: Vec<CallId> = all.iter().filter(|c| !c.conference).map(|c| c.id).collect();
+        match conf {
+            Some(id) if !up.is_empty() => {
+                // the others go on hold (one still ringing out is cancelled), the conference
+                // comes forward
+                if self.call.as_ref().is_some_and(|c| c.id != id) {
+                    self.leave_front();
+                }
+                self.bring(id);
+                let _ = self.set_hold(false);
+                let c = self.call.as_mut().unwrap();
+                c.merge = up;
+                c.merge_from = Some(self.now);
+                Ok(id)
+            }
+            None if up.len() >= 2 => {
+                let uri = format!("sip:mmtel@conf-factory.{}", self.domain);
+                self.start_call(uri, false, up)
+            }
+            _ => Err("merging needs two calls".into()),
+        }
+    }
+
+    /// REFERs the calls a conference of ours is waiting for, once each is settled: no
+    /// re-INVITE of its own going on (its hold), else the network's UPDATE could cross it. Not
+    /// in on_call: all calls are where they belong.
+    fn merge_now(&mut self) {
+        let now = self.now;
+        let all: Vec<&Call> = self.call.iter().chain(&self.parked).collect();
+        let busy = |id: CallId| all.iter().find(|c| c.id == id).is_some_and(|c| c.reinviting.is_some() || c.reinvite_due.is_some() || c.ok.is_some());
+        let ready: Vec<(CallId, Vec<String>)> = all.iter()
+            .filter(|c| c.conference && c.state == CallState::Talking && !c.merge.is_empty())
+            .filter(|c| c.merge.iter().all(|i| !busy(*i)) || c.merge_from.is_some_and(|t| now >= t + 10_000))
+            .map(|c| (c.id, c.merge.iter().filter_map(|i| all.iter().find(|o| o.id == *i && o.state == CallState::Talking && !o.cancelled)).map(|o| self.refer_to(o)).collect()))
+            .collect();
+        for (id, targets) in ready {
+            self.on_call(id, |p| {
+                p.call.as_mut().unwrap().merge.clear();
+                for to in targets {
+                    let mut d = p.call.as_ref().unwrap().d.clone();
+                    let mut m = p.in_dialog(&mut d, "REFER");
+                    m.add("Refer-To", to).add("Referred-By", format!("<{}>", p.impu)).add("Contact", p.call_contact());
+                    p.call.as_mut().unwrap().d = d;
+                    p.send(m, Purpose::InDialog);
+                }
+            });
+        }
+    }
+
+    /// Refer-To for one of our calls: the other phone's SIP URI with Replaces naming the call
+    /// (RFC 3891: its tags as the other phone has them). A tel: URI can't carry headers, so it
+    /// becomes sip:...;user=phone.
+    fn refer_to(&self, o: &Call) -> String {
+        let replaces = format!("{};to-tag={};from-tag={}", o.d.call_id, o.d.remote_tag, o.d.local_tag);
+        let uri = uri_in(&o.d.remote);
+        let uri = match uri.strip_prefix("tel:") {
+            Some(n) => format!("sip:{}@{};user=phone", n.split(';').next().unwrap_or(n), self.domain),
+            None => uri.split('?').next().unwrap_or(&uri).to_string(),
+        };
+        format!("<{uri}?Replaces={}>", escape(&replaces))
+    }
+
+    /// Calls a URI; the call we're in waits on hold.
+    fn start_call(&mut self, uri: String, video: bool, merge: Vec<CallId>) -> Result<CallId, String> {
         if !self.registered() {
             return Err("not registered".into());
         }
-        if self.call.as_ref().is_some_and(|c| c.state != CallState::Talking) || self.parked.iter().any(|c| c.state == CallState::Calling) {
+        if self.call.as_ref().is_some_and(|c| c.state != CallState::Talking) || self.parked.iter().any(|c| c.state == CallState::Calling && !c.cancelled) {
             return Err("already calling".into());
         }
-        if self.calls().len() >= MAX_CALLS {
+        // a conference takes the place of the calls it merges
+        if self.calls().len() >= MAX_CALLS + usize::from(!merge.is_empty()) {
             return Err("too many calls".into());
         }
         // the call we're in waits on hold
@@ -1061,7 +1179,6 @@ impl Phone {
         if let Some(c) = self.call.take() {
             self.parked.push(c);
         }
-        let uri = if number.starts_with('+') { format!("tel:{number}") } else { format!("sip:{number}@{};user=phone", self.domain) };
         let id = self.next_call;
         self.next_call += 1;
         let d = Dialog {
@@ -1073,7 +1190,7 @@ impl Phone {
             id, state: CallState::Calling, outgoing: true, d, invite: Msg::request("INVITE", &uri), invite_origin: None, rtp_port,
             session: u64::from(crate::base::crypto::random_spi()), version: 1, codec: None, target: None, direction: "sendrecv", stream: None,
             answered_early: false, preconditions: false, remote_ready: true, rseq: 0, ok: None, since: self.now, cancelled: false,
-            pracked: vec![], ringing_sent: false, lines: vec![], v: Video { cap: self.cfg.video_level, ..Video::new(rtp_port + 2, video) }, reinvite_due: None, reinviting: None, held: false, hold_sent: false, hold_agreed: false, hold_shown: None,
+            pracked: vec![], ringing_sent: false, lines: vec![], v: Video { cap: self.cfg.video_level, ..Video::new(rtp_port + 2, video) }, reinvite_due: None, reinviting: None, held: false, hold_sent: false, hold_agreed: false, hold_shown: None, conference: false, merge, merge_from: None,
         };
         let mut m = self.request("INVITE", &uri, &c.d.remote, &c.d.call_id, 1, &c.d.local_tag);
         m.add("Contact", self.call_contact());
@@ -1083,6 +1200,7 @@ impl Phone {
         m.add("P-Preferred-Service", "urn:urn-7:3gpp-service.ims.icsi.mmtel");
         m.add("Content-Type", "application/sdp");
         self.call = Some(c);
+        self.front = Some(id);
         m.body = self.our_sdp(false);
         self.call.as_mut().unwrap().invite = m.clone();
         let branch = self.send(m, Purpose::Invite(id));
@@ -1164,6 +1282,9 @@ impl Phone {
                     c.state = CallState::Talking;
                     let codec = c.codec.as_ref().map_or("no common codec".into(), |x| x.name().to_string());
                     self.events.push_back(Event::Answered { call: id, codec });
+                    if !c.merge.is_empty() {
+                        (c.conference, c.merge_from) = (true, Some(self.now));
+                    }
                 }
             }
             _ => {
@@ -1272,7 +1393,7 @@ impl Phone {
             rtp_port: self.free_port(), session: u64::from(crate::base::crypto::random_spi()), version: 1,
             target: offer.as_ref().and_then(|r| r.target()), direction: mirror(offer.as_ref().map_or("", |r| &r.direction)), codec, stream: None, remote_ready: !preconditions || offer.as_ref().is_some_and(|r| r.ready),
             answered_early: false, preconditions, rseq: 0, ok: None, since: self.now, cancelled: false, pracked: vec![], ringing_sent: false,
-            lines: vec![], v: Video::default(), reinvite_due: None, reinviting: None, held: false, hold_sent: false, hold_agreed: false, hold_shown: None,
+            lines: vec![], v: Video::default(), reinvite_due: None, reinviting: None, held: false, hold_sent: false, hold_agreed: false, hold_shown: None, conference: false, merge: vec![], merge_from: None,
         };
         (c.v.port, c.v.cap) = (c.rtp_port + 2, self.cfg.video_level);
         if let Some(r) = &offer {
@@ -1506,8 +1627,12 @@ impl Phone {
                     return;
                 }
                 self.send_cancel();
-                // give the far end a while to say 487; then it's over anyway
+                // give the far end a while to say 487; then it's over anyway. Meanwhile it's
+                // out of the way: another call can come to the front
                 self.events.push_back(Event::Ended { call: id, why: "hung up".into() });
+                if let Some(c) = self.call.take() {
+                    self.parked.push(c);
+                }
             }
             (CallState::Incoming, _) => {
                 let (m, o, tag) = (c.invite.clone(), c.invite_origin.clone().unwrap(), c.d.local_tag.clone());
@@ -1622,7 +1747,8 @@ impl Phone {
             } else {
                 // refused: as before, but our camera follows what was agreed, and so does hold
                 c.v.camera = c.v.camera && sends(c.v.dir);
-                c.held = c.hold_agreed;
+                // a call in the background stays held on our side, whatever they said
+                c.held = c.hold_agreed || self.front.is_some_and(|f| f != c.id);
             }
             if let Some(inv) = sent {
                 self.ack_failure(&inv, r);
@@ -1776,7 +1902,7 @@ impl Phone {
     pub fn send_audio(&mut self, pcm: &[i16; FRAME]) {
         let Some(c) = &mut self.call else { return };
         let (Some(codec), Some(target)) = (&c.codec, c.target) else { return };
-        if c.state != CallState::Talking && !(c.outgoing && c.target.is_some()) || !matches!(c.direction, "sendrecv" | "sendonly") || c.held {
+        if c.state != CallState::Talking && !(c.outgoing && c.target.is_some()) || !matches!(c.direction, "sendrecv" | "sendonly") || c.held || c.cancelled {
             return;
         }
         let s = c.stream.get_or_insert_with(|| Stream::new(codec.clone()));
@@ -1952,6 +2078,10 @@ impl Phone {
                     if !c.cancelled && c.state == CallState::Calling {
                         p.send_cancel();
                         p.events.push_back(Event::Ended { call: id, why: "no answer".into() });
+                        // out of the way until the 487, as when hung up
+                        if let Some(c) = p.call.take() {
+                            p.parked.push(c);
+                        }
                     }
                 });
             }
@@ -1973,7 +2103,13 @@ impl Phone {
                 }
                 Purpose::Text(id) => self.text_failed(id, "no answer from the network"),
                 Purpose::Reinvite(id) => {
-                    self.on_call(id, |p| p.call.as_mut().unwrap().reinviting = None);
+                    // as if refused: hold stays as it was agreed
+                    let front = self.front;
+                    self.on_call(id, |p| {
+                        let c = p.call.as_mut().unwrap();
+                        c.reinviting = None;
+                        c.held = c.hold_agreed || front.is_some_and(|f| f != c.id);
+                    });
                 }
                 _ => {}
             }
@@ -2080,7 +2216,7 @@ mod tests {
             invite_origin: Some(Origin { tcp: None, local: 5060, remote: 5060 }), rtp_port: 30000, session: 1, version: 1, codec: None,
             target: None, direction: "sendrecv", stream: None, answered_early: false, preconditions: false, remote_ready: true, rseq: 0,
             ok: None, since: 0, cancelled: false, pracked: vec![], ringing_sent: false, lines: vec![], v: Video::new(30002, false),
-            reinvite_due: None, reinviting: None, held: false, hold_sent: false, hold_agreed: false, hold_shown: None,
+            reinvite_due: None, reinviting: None, held: false, hold_sent: false, hold_agreed: false, hold_shown: None, conference: false, merge: vec![], merge_from: None,
         }
     }
 
@@ -2140,11 +2276,13 @@ mod tests {
         assert!(!p.call.as_ref().unwrap().cancelled);
         p.now = RING + TIMEOUT;
         tick(&mut p);
-        assert!(p.call.as_ref().unwrap().cancelled);
+        // out of the way, as when hung up, until it's over
+        assert!(p.call.is_none());
+        assert!(p.parked.iter().any(|c| c.id == 1 && c.cancelled));
         assert!(p.events.iter().any(|e| matches!(e, Event::Ended { why, .. } if why == "no answer")));
         assert!(p.txs.iter().any(|t| t.method == "CANCEL"));
         p.now += TIMEOUT + 1;
         tick(&mut p);
-        assert!(p.call.is_none());
+        assert!(p.call.is_none() && p.parked.is_empty());
     }
 }

@@ -130,6 +130,9 @@ struct Dial {
 struct Answer {
     #[serde(default)]
     video: bool,
+    /// One call of several that ring; else whichever rings.
+    #[serde(default)]
+    id: Option<u32>,
 }
 
 /// One call of several.
@@ -276,7 +279,12 @@ fn handle(mut s: TcpStream, port: u16, remote: bool, token: &str, shared: &Share
                 }),
                 "/api/answer" => {
                     let a = serde_json::from_slice::<Answer>(&req.body).unwrap_or_default();
-                    if st.send(if a.video { Command::AnswerVideo } else { Command::Answer }) { Ok(()) } else { Err("not connected".into()) }
+                    let c = match a.id {
+                        Some(id) => Command::AnswerCall(id, a.video),
+                        None if a.video => Command::AnswerVideo,
+                        None => Command::Answer,
+                    };
+                    if st.send(c) { Ok(()) } else { Err("not connected".into()) }
                 }
                 "/api/camera" => serde_json::from_slice::<Camera>(&req.body).map_err(|e| e.to_string()).and_then(|c| {
                     if st.send(Command::Camera(c.on)) { Ok(()) } else { Err("not connected".into()) }
@@ -292,6 +300,10 @@ fn handle(mut s: TcpStream, port: u16, remote: bool, token: &str, shared: &Share
                     // one call of several, or the one in front
                     let id = serde_json::from_slice::<Id>(&req.body).ok().and_then(|i| i.id);
                     if st.send(id.map_or(Command::HangUp, Command::HangUpCall)) { Ok(()) } else { Err("not connected".into()) }
+                }
+                "/api/merge" => {
+                    st.merge();
+                    Ok(())
                 }
                 "/api/swap" => serde_json::from_slice::<Id>(&req.body).map_err(|e| e.to_string()).and_then(|i| {
                     let id = i.id.ok_or("which call?")?;

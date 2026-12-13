@@ -270,6 +270,9 @@ impl Ims {
     pub(super) fn subscribe(&mut self, now: Time, key: &str, imsi: &str) {
         let req = self.server[key].req.clone();
         let event = req.get("Event").unwrap_or("").split(';').next().unwrap_or("").trim();
+        if event.eq_ignore_ascii_case("conference") {
+            return self.conf_subscribe(now, key);
+        }
         if !event.eq_ignore_ascii_case("reg") {
             return self.reply(now, key, 489, "Bad Event");
         }
